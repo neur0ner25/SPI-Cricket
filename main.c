@@ -11,6 +11,7 @@
 
 #include "pico/stdlib.h"
 #include "pico/time.h"
+#include "hardware/clocks.h"
 #include "hardware/spi.h"
 #include "tusb.h"
 #include "serprog.h"
@@ -18,20 +19,15 @@
 #define CDC_ITF     0           // USB CDC interface no
 
 #define SPI_IF      spi0        // Which PL022 to use
-#define SPI_BAUD    10000000    // Default baudrate (4 MHz - SPI default)
+#define SPI_BAUD    10000000    // Default baudrate (10 MHz)
 #define SPI_CS      5
 #define SPI_MISO    4
 #define SPI_MOSI    3
 #define SPI_SCK     2
-#define MAX_BUFFER_SIZE 256
-#define MAX_OPBUF_SIZE 64
-#define SERIAL_BUFFER_SIZE 64
 #define SPI_BUF_SIZE 4096
+#define SPI_MAX_XFER_LEN 65536u
 #define IO_TIMEOUT_MS 2000
 
-// Define a global operation buffer and a pointer to track the current position
-uint8_t opbuf[MAX_OPBUF_SIZE];
-uint32_t opbuf_pos = 0;
 static uint8_t spi_buf[SPI_BUF_SIZE];
 static bool spi_enabled = false;
 static volatile bool spi_off_requested = false;
@@ -79,6 +75,16 @@ static void disable_spi(void)
 
 static uint configure_spi_baudrate(uint want_baud)
 {
+    uint32_t freq_in = clock_get_hz(clk_peri);
+    uint32_t min_baud = (freq_in + (254u * 256u) - 1u) / (254u * 256u);
+    uint32_t max_baud = freq_in / 2u;
+
+    if (want_baud < min_baud) {
+        want_baud = min_baud;
+    } else if (want_baud > max_baud) {
+        want_baud = max_baud;
+    }
+
     if (spi_enabled) {
         return spi_set_baudrate(SPI_IF, want_baud);
     }
@@ -252,39 +258,31 @@ static void command_loop(void)
         case S_CMD_Q_RDNMAXLEN:
         case S_CMD_Q_WRNMAXLEN:
             {
+                uint32_t max_len = SPI_MAX_XFER_LEN;
                 sendbyte_blocking(S_ACK);
-
-                // Break down MAX_BUFFER_SIZE into three bytes (24 bits) in little-endian format
-                sendbyte_blocking(32 & 0xFF);         // LSB
-                sendbyte_blocking((32 >> 8) & 0xFF);  // Middle byte
-                sendbyte_blocking((32 >> 16) & 0xFF); // MSB
-
+                sendbytes_blocking(&max_len, 3);
                 break;
             }
         case S_CMD_Q_CMDMAP:
             {
                 static const uint32_t cmdmap[8] = {
-                      (1 << S_CMD_NOP)       |
-                      (1 << S_CMD_Q_IFACE)   |
-                      (1 << S_CMD_Q_RDNMAXLEN)   |
-                      (1 << S_CMD_Q_WRNMAXLEN)   |
-                      (1 << S_CMD_Q_CMDMAP)  |
-                      (1 << S_CMD_Q_PGMNAME) |
-                      (1 << S_CMD_Q_SERBUF)  |
-                      (1 << S_CMD_Q_BUSTYPE) |
-                      (1 << S_CMD_SYNCNOP)   |
-                      (1 << S_CMD_O_SPIOP)   |
-                      (1 << S_CMD_S_BUSTYPE) |
-                      (1 << S_CMD_S_SPI_FREQ)|
-                      (1 << S_CMD_S_PIN_STATE)|
-                      (1 << S_CMD_R_BYTE)|
-                      (1 << S_CMD_O_WRITEB)|
-                      (1 << S_CMD_O_INIT)|
-                      (1 << S_CMD_O_EXEC)
+                      (1 << S_CMD_NOP)         |
+                      (1 << S_CMD_Q_IFACE)     |
+                      (1 << S_CMD_Q_CMDMAP)    |
+                      (1 << S_CMD_Q_PGMNAME)   |
+                      (1 << S_CMD_Q_SERBUF)    |
+                      (1 << S_CMD_Q_BUSTYPE)   |
+                      (1 << S_CMD_Q_WRNMAXLEN) |
+                      (1 << S_CMD_SYNCNOP)     |
+                      (1 << S_CMD_Q_RDNMAXLEN) |
+                      (1 << S_CMD_S_BUSTYPE)   |
+                      (1 << S_CMD_O_SPIOP)     |
+                      (1 << S_CMD_S_SPI_FREQ)  |
+                      (1 << S_CMD_S_PIN_STATE)
                 };
 
                 sendbyte_blocking(S_ACK);
-                sendbytes_blocking((uint8_t *) cmdmap, sizeof cmdmap);
+                sendbytes_blocking(cmdmap, sizeof(cmdmap));
                 break;
             }
         case S_CMD_Q_PGMNAME:
@@ -292,18 +290,14 @@ static void command_loop(void)
                 static const char progname[16] = "pico-serprog";
 
                 sendbyte_blocking(S_ACK);
-                sendbytes_blocking(progname, sizeof progname);
+                sendbytes_blocking(progname, sizeof(progname));
                 break;
             }
         case S_CMD_Q_SERBUF:
             {
+                uint16_t serbuf_size = CFG_TUD_CDC_RX_BUFSIZE;
                 sendbyte_blocking(S_ACK);
-
-                // Send the buffer size as a 16-bit little-endian value
-                uint16_t bufferSizeLE = SERIAL_BUFFER_SIZE & 0xFFFF;
-                sendbyte_blocking((uint8_t)(bufferSizeLE & 0xFF));        // Lower byte
-                sendbyte_blocking((uint8_t)((bufferSizeLE >> 8) & 0xFF)); // Upper byte
-
+                sendbytes_blocking(&serbuf_size, 2);
                 break;
             }
         case S_CMD_Q_BUSTYPE:
@@ -320,8 +314,8 @@ static void command_loop(void)
                 if (!readbyte_blocking(&bustype)) {
                     break;
                 }
-                // If SPI is among the requsted bus types we succeed, fail otherwise
-                if (bustype & (1 << 3))
+                // Succeed only if exactly BUS_SPI is requested
+                if (bustype == (1 << 3))
                     sendbyte_blocking(S_ACK);
                 else
                     sendbyte_blocking(S_NAK);
@@ -399,124 +393,6 @@ static void command_loop(void)
                     enable_spi(baud);
                 else
                     disable_spi();
-                sendbyte_blocking(S_ACK);
-                break;
-            }
-        case S_CMD_R_BYTE:
-            {
-                uint32_t addr = 0;
-                if (!readbytes_blocking(&addr, 3)) {
-                    break;
-                }
-                uint8_t data = 0;
-
-                enable_spi(baud);
-                cs_select(SPI_CS);
-                spi_write_blocking(SPI_IF, (uint8_t*)&addr, 3); // Send address
-                spi_read_blocking(SPI_IF, 0, &data, 1); // Read one byte
-                cs_deselect(SPI_CS);
-
-                sendbyte_blocking(S_ACK);
-                sendbyte_blocking(data);
-                break;
-            }
-        case S_CMD_R_NBYTES:
-            {
-                uint32_t addr = 0, len = 0;
-                if (!readbytes_blocking(&addr, 3) || !readbytes_blocking(&len, 3)) {
-                    break;
-                }
-
-                uint8_t buffer[MAX_BUFFER_SIZE]; // Define MAX_BUFFER_SIZE based on your hardware capability
-
-                enable_spi(baud);
-                cs_select(SPI_CS);
-                spi_write_blocking(SPI_IF, (uint8_t*)&addr, 3); // Send address
-
-                bool ok = true;
-                while (len > 0) {
-                    uint32_t chunk_size = (len < MAX_BUFFER_SIZE) ? len : MAX_BUFFER_SIZE;
-                    spi_read_blocking(SPI_IF, 0, buffer, chunk_size);
-                    if (!sendbytes_blocking(buffer, chunk_size)) {
-                        ok = false;
-                        break;
-                    }
-                    len -= chunk_size;
-                }
-
-                cs_deselect(SPI_CS);
-                if (ok) {
-                    sendbyte_blocking(S_ACK);
-                } else {
-                    disable_spi();
-                }
-                break;
-            }
-        case S_CMD_O_WRITEB:
-            {
-                if (opbuf_pos + 5 > MAX_OPBUF_SIZE) {
-                    sendbyte_blocking(S_NAK);
-                    break;
-                }
-
-                uint32_t addr = 0;
-                uint8_t byte = 0;
-                if (!readbytes_blocking(&addr, 3) || !readbyte_blocking(&byte)) {
-                    break;
-                }
-
-                // Store in operation buffer (assuming format: 1-byte command, 3-byte address, 1-byte data)
-                opbuf[opbuf_pos++] = S_CMD_O_WRITEB;
-                memcpy(&opbuf[opbuf_pos], &addr, 3);
-                opbuf_pos += 3;
-                opbuf[opbuf_pos++] = byte;
-
-                sendbyte_blocking(S_ACK);
-                break;
-            }
-        case S_CMD_O_INIT:
-            {
-                opbuf_pos = 0; // Reset the operation buffer position
-                memset(opbuf, 0, MAX_OPBUF_SIZE); // Clear the buffer (optional)
-                sendbyte_blocking(S_ACK);
-                break;
-            }
-        case S_CMD_O_EXEC:
-            {
-                if (opbuf_pos == 0) {
-                    sendbyte_blocking(S_NAK);
-                    break;
-                }
-
-                // Send ACK before handling the operation buffer
-                sendbyte_blocking(S_ACK);
-
-                enable_spi(baud);
-
-                // Handle the operation buffer
-                uint32_t i = 0;
-                while (i < opbuf_pos) {
-                    uint8_t cmd = opbuf[i++];
-                    uint32_t addr;
-                    uint8_t byte;
-
-                    switch (cmd) {
-                    case S_CMD_O_WRITEB:
-                        memcpy(&addr, &opbuf[i], 3);
-                        i += 3;
-                        byte = opbuf[i++];
-                        cs_select(SPI_CS);
-                        spi_write_blocking(SPI_IF, (uint8_t*)&addr, 3); // Send address
-                        spi_write_blocking(SPI_IF, &byte, 1); // Send data
-                        cs_deselect(SPI_CS);
-                        break;
-                    default:
-                        sendbyte_blocking(S_NAK);
-                        break;
-                    }
-                }
-
-                // Send ACK after handling the operation buffer
                 sendbyte_blocking(S_ACK);
                 break;
             }

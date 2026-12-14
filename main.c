@@ -26,13 +26,24 @@
 #define MAX_BUFFER_SIZE 256
 #define MAX_OPBUF_SIZE 64
 #define SERIAL_BUFFER_SIZE 64
+#define SPI_BUF_SIZE 4096
+#define IO_TIMEOUT_MS 2000
 
 // Define a global operation buffer and a pointer to track the current position
 uint8_t opbuf[MAX_OPBUF_SIZE];
 uint32_t opbuf_pos = 0;
+static uint8_t spi_buf[SPI_BUF_SIZE];
+static bool spi_enabled = false;
+static volatile bool spi_off_requested = false;
+static volatile bool session_aborted = false;
+static bool cdc_dtr_seen = false;
 
 static void enable_spi(uint baud)
 {
+    if (spi_enabled) {
+        return;
+    }
+
     // Setup chip select GPIO
     gpio_init(SPI_CS);
     gpio_put(SPI_CS, 1);
@@ -43,9 +54,11 @@ static void enable_spi(uint baud)
     gpio_set_function(SPI_MISO, GPIO_FUNC_SPI);
     gpio_set_function(SPI_MOSI, GPIO_FUNC_SPI);
     gpio_set_function(SPI_SCK,  GPIO_FUNC_SPI);
+
+    spi_enabled = true;
 }
 
-static void disable_spi()
+static void disable_spi(void)
 {
     // Set all pins to SIO inputs
     gpio_init(SPI_CS);
@@ -61,6 +74,62 @@ static void disable_spi()
 
     // Disable SPI peripheral
     spi_deinit(SPI_IF);
+    spi_enabled = false;
+}
+
+static uint configure_spi_baudrate(uint want_baud)
+{
+    if (spi_enabled) {
+        return spi_set_baudrate(SPI_IF, want_baud);
+    }
+
+    // Temporarily unreset SPI peripheral to compute actual hardware baudrate
+    // without configuring or enabling any GPIO pins.
+    spi_init(SPI_IF, want_baud);
+    uint actual_baud = spi_get_baudrate(SPI_IF);
+    spi_deinit(SPI_IF);
+    return actual_baud;
+}
+
+void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
+{
+    (void) rts;
+    if (itf != CDC_ITF) {
+        return;
+    }
+    if (dtr) {
+        cdc_dtr_seen = true;
+        session_aborted = false;
+    } else {
+        spi_off_requested = true;
+        if (cdc_dtr_seen) {
+            session_aborted = true;
+        }
+    }
+}
+
+void tud_mount_cb(void)
+{
+    session_aborted = false;
+}
+
+void tud_umount_cb(void)
+{
+    cdc_dtr_seen = false;
+    spi_off_requested = true;
+    session_aborted = true;
+}
+
+void tud_suspend_cb(bool remote_wakeup)
+{
+    (void) remote_wakeup;
+    spi_off_requested = true;
+    session_aborted = true;
+}
+
+void tud_resume_cb(void)
+{
+    session_aborted = false;
 }
 
 static inline void cs_select(uint cs_pin) {
@@ -75,60 +144,103 @@ static inline void cs_deselect(uint cs_pin) {
     sleep_us(1); // Additional delay after CS is pulled high
 }
 
-static void wait_for_read(void)
+static uint8_t read_command_byte(void)
 {
-    do
+    while (!tud_cdc_n_available(CDC_ITF)) {
+        if (spi_off_requested) {
+            spi_off_requested = false;
+            disable_spi();
+        }
         tud_task();
-    while (!tud_cdc_n_available(CDC_ITF));
-}
-
-static inline void readbytes_blocking(void *b, uint32_t len)
-{
-    while (len) {
-        wait_for_read();
-        uint32_t r = tud_cdc_n_read(CDC_ITF, b, len);
-        b += r;
-        len -= r;
     }
-}
+    if (spi_off_requested) {
+        spi_off_requested = false;
+        disable_spi();
+    }
+    session_aborted = false;
 
-static inline uint8_t readbyte_blocking(void)
-{
-    wait_for_read();
-    uint8_t b;
+    uint8_t b = 0;
     tud_cdc_n_read(CDC_ITF, &b, 1);
     return b;
 }
 
-static void wait_for_write(void)
+static bool wait_for_read(void)
 {
-    do {
+    absolute_time_t deadline = make_timeout_time_ms(IO_TIMEOUT_MS);
+    while (!tud_cdc_n_available(CDC_ITF)) {
         tud_task();
-    } while (!tud_cdc_n_write_available(CDC_ITF));
+        if (session_aborted || time_reached(deadline)) {
+            spi_off_requested = true;
+            return false;
+        }
+    }
+    return true;
 }
 
-static inline void sendbytes_blocking(const void *b, uint32_t len)
+static inline bool readbytes_blocking(void *b, uint32_t len)
 {
+    uint8_t *p = (uint8_t *) b;
     while (len) {
-        // wait_for_write();
-        uint32_t w = tud_cdc_n_write(CDC_ITF, b, len);
-        b += w;
+        if (!wait_for_read()) {
+            return false;
+        }
+        uint32_t r = tud_cdc_n_read(CDC_ITF, p, len);
+        p += r;
+        len -= r;
+    }
+    return true;
+}
+
+static inline bool readbyte_blocking(uint8_t *b)
+{
+    if (!wait_for_read()) {
+        return false;
+    }
+    return tud_cdc_n_read(CDC_ITF, b, 1) == 1;
+}
+
+static bool wait_for_write(void)
+{
+    absolute_time_t deadline = make_timeout_time_ms(IO_TIMEOUT_MS);
+    while (!tud_cdc_n_write_available(CDC_ITF)) {
+        tud_cdc_n_write_flush(CDC_ITF);
+        tud_task();
+        if (session_aborted || time_reached(deadline)) {
+            spi_off_requested = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline bool sendbytes_blocking(const void *b, uint32_t len)
+{
+    const uint8_t *p = (const uint8_t *) b;
+    while (len) {
+        if (!wait_for_write()) {
+            return false;
+        }
+        uint32_t w = tud_cdc_n_write(CDC_ITF, p, len);
+        p += w;
         len -= w;
     }
+    return true;
 }
 
-static inline void sendbyte_blocking(uint8_t b)
+static inline bool sendbyte_blocking(uint8_t b)
 {
-    wait_for_write();
-    tud_cdc_n_write(CDC_ITF, &b, 1);
+    if (!wait_for_write()) {
+        return false;
+    }
+    return tud_cdc_n_write(CDC_ITF, &b, 1) == 1;
 }
 
 static void command_loop(void)
 {
-    uint baud = spi_get_baudrate(SPI_IF);
+    uint baud = SPI_BAUD;
 
     for (;;) {
-        switch (readbyte_blocking()) {
+        switch (read_command_byte()) {
         case S_CMD_NOP:
             sendbyte_blocking(S_ACK);
             break;
@@ -164,6 +276,7 @@ static void command_loop(void)
                       (1 << S_CMD_O_SPIOP)   |
                       (1 << S_CMD_S_BUSTYPE) |
                       (1 << S_CMD_S_SPI_FREQ)|
+                      (1 << S_CMD_S_PIN_STATE)|
                       (1 << S_CMD_R_BYTE)|
                       (1 << S_CMD_O_WRITEB)|
                       (1 << S_CMD_O_INIT)|
@@ -202,69 +315,71 @@ static void command_loop(void)
             sendbyte_blocking(S_ACK);
             break;
         case S_CMD_S_BUSTYPE:
-            // If SPI is among the requsted bus types we succeed, fail otherwise
-            if((uint8_t) readbyte_blocking() & (1 << 3))
-                sendbyte_blocking(S_ACK);
-            else
-                sendbyte_blocking(S_NAK);
-            break;
+            {
+                uint8_t bustype = 0;
+                if (!readbyte_blocking(&bustype)) {
+                    break;
+                }
+                // If SPI is among the requsted bus types we succeed, fail otherwise
+                if (bustype & (1 << 3))
+                    sendbyte_blocking(S_ACK);
+                else
+                    sendbyte_blocking(S_NAK);
+                break;
+            }
         case S_CMD_O_SPIOP:
             {
-                uint32_t slen, rlen;
-                readbytes_blocking(&slen, 3); // Read send length
-                readbytes_blocking(&rlen, 3); // Read receive length
-                slen &= 0x00FFFFFF; // Mask to use only the lower 24 bits
-                rlen &= 0x00FFFFFF; // Mask to use only the lower 24 bits
-
-                uint8_t tx_buffer[MAX_BUFFER_SIZE]; // Buffer for transmit data
-                uint8_t rx_buffer[MAX_BUFFER_SIZE]; // Buffer for receive data
-
-                // Read data to be sent (if slen > 0)
-                if (slen > 0) {
-                    readbytes_blocking(tx_buffer, slen);
-                }
-
-                // Perform SPI operation
-                cs_select(SPI_CS);
-                if (slen > 0) {
-                    spi_write_blocking(SPI_IF, tx_buffer, slen);
-                }
-                if (rlen > 0 && rlen < MAX_BUFFER_SIZE ) {
-                    spi_read_blocking(SPI_IF, 0, rx_buffer, rlen);
-                    // Send ACK followed by received data
-                    sendbyte_blocking(S_ACK);
-                    if (rlen > 0) {
-                        sendbytes_blocking(rx_buffer, rlen);
-                    }
-
-                    cs_deselect(SPI_CS);
+                uint32_t wlen = 0;
+                uint32_t rlen = 0;
+                if (!readbytes_blocking(&wlen, 3) || !readbytes_blocking(&rlen, 3)) {
+                    disable_spi();
                     break;
                 }
 
-                // Send ACK after handling slen (before reading)
-                sendbyte_blocking(S_ACK);
+                // Perform SPI operation
+                enable_spi(baud);
+                cs_select(SPI_CS);
 
-                // Handle receive operation in chunks for large rlen
-                uint32_t chunk;
-                char buf[128];
-
-                for(uint32_t i = 0; i < rlen; i += chunk) {
-                    chunk = MIN(rlen - i, sizeof(buf));
-                    spi_read_blocking(SPI_IF, 0, buf, chunk);
-                    // Send ACK followed by received data
-                    sendbyte_blocking(S_ACK);
-                    sendbytes_blocking(buf, rlen);
+                bool ok = true;
+                while (wlen) {
+                    uint32_t cur = MIN(wlen, sizeof(spi_buf));
+                    if (!readbytes_blocking(spi_buf, cur)) {
+                        ok = false;
+                        break;
+                    }
+                    spi_write_blocking(SPI_IF, spi_buf, cur);
+                    wlen -= cur;
                 }
+
+                if (ok && !sendbyte_blocking(S_ACK)) {
+                    ok = false;
+                }
+
+                while (ok && rlen) {
+                    uint32_t cur = MIN(rlen, sizeof(spi_buf));
+                    spi_read_blocking(SPI_IF, 0, spi_buf, cur);
+                    if (!sendbytes_blocking(spi_buf, cur)) {
+                        ok = false;
+                        break;
+                    }
+                    rlen -= cur;
+                }
+
                 cs_deselect(SPI_CS);
+                if (!ok) {
+                    disable_spi();
+                }
                 break;
             }
-            case S_CMD_S_SPI_FREQ:
+        case S_CMD_S_SPI_FREQ:
             {
-                uint32_t want_baud;
-                readbytes_blocking(&want_baud, 4);
+                uint32_t want_baud = 0;
+                if (!readbytes_blocking(&want_baud, 4)) {
+                    break;
+                }
                 if (want_baud) {
                     // Set frequence
-                    baud = spi_set_baudrate(SPI_IF, want_baud);
+                    baud = configure_spi_baudrate(want_baud);
                     // Send back actual value
                     sendbyte_blocking(S_ACK);
                     sendbytes_blocking(&baud, 4);
@@ -274,12 +389,28 @@ static void command_loop(void)
                 }
                 break;
             }
+        case S_CMD_S_PIN_STATE:
+            {
+                uint8_t state = 0;
+                if (!readbyte_blocking(&state)) {
+                    break;
+                }
+                if (state)
+                    enable_spi(baud);
+                else
+                    disable_spi();
+                sendbyte_blocking(S_ACK);
+                break;
+            }
         case S_CMD_R_BYTE:
             {
-                uint32_t addr;
-                readbytes_blocking(&addr, 3);
-                uint8_t data;
+                uint32_t addr = 0;
+                if (!readbytes_blocking(&addr, 3)) {
+                    break;
+                }
+                uint8_t data = 0;
 
+                enable_spi(baud);
                 cs_select(SPI_CS);
                 spi_write_blocking(SPI_IF, (uint8_t*)&addr, 3); // Send address
                 spi_read_blocking(SPI_IF, 0, &data, 1); // Read one byte
@@ -291,25 +422,34 @@ static void command_loop(void)
             }
         case S_CMD_R_NBYTES:
             {
-                uint32_t addr, len;
-                readbytes_blocking(&addr, 3);
-                readbytes_blocking(&len, 3);
+                uint32_t addr = 0, len = 0;
+                if (!readbytes_blocking(&addr, 3) || !readbytes_blocking(&len, 3)) {
+                    break;
+                }
 
                 uint8_t buffer[MAX_BUFFER_SIZE]; // Define MAX_BUFFER_SIZE based on your hardware capability
 
+                enable_spi(baud);
                 cs_select(SPI_CS);
                 spi_write_blocking(SPI_IF, (uint8_t*)&addr, 3); // Send address
 
+                bool ok = true;
                 while (len > 0) {
                     uint32_t chunk_size = (len < MAX_BUFFER_SIZE) ? len : MAX_BUFFER_SIZE;
                     spi_read_blocking(SPI_IF, 0, buffer, chunk_size);
-                    sendbytes_blocking(buffer, chunk_size);
+                    if (!sendbytes_blocking(buffer, chunk_size)) {
+                        ok = false;
+                        break;
+                    }
                     len -= chunk_size;
                 }
 
                 cs_deselect(SPI_CS);
-
-                sendbyte_blocking(S_ACK);
+                if (ok) {
+                    sendbyte_blocking(S_ACK);
+                } else {
+                    disable_spi();
+                }
                 break;
             }
         case S_CMD_O_WRITEB:
@@ -319,10 +459,11 @@ static void command_loop(void)
                     break;
                 }
 
-                uint32_t addr;
-                uint8_t byte;
-                readbytes_blocking(&addr, 3);
-                byte = readbyte_blocking();
+                uint32_t addr = 0;
+                uint8_t byte = 0;
+                if (!readbytes_blocking(&addr, 3) || !readbyte_blocking(&byte)) {
+                    break;
+                }
 
                 // Store in operation buffer (assuming format: 1-byte command, 3-byte address, 1-byte data)
                 opbuf[opbuf_pos++] = S_CMD_O_WRITEB;
@@ -349,6 +490,8 @@ static void command_loop(void)
 
                 // Send ACK before handling the operation buffer
                 sendbyte_blocking(S_ACK);
+
+                enable_spi(baud);
 
                 // Handle the operation buffer
                 uint32_t i = 0;
@@ -390,8 +533,8 @@ int main()
 {
     // Setup USB
     tusb_init();
-    // Setup PL022 SPI
-    enable_spi(SPI_BAUD);
+    // Keep SPI GPIOs in high-impedance state until flashing starts
+    disable_spi();
 
     command_loop();
 }

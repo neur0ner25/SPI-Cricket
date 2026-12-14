@@ -13,6 +13,11 @@
 #include "pico/time.h"
 #include "hardware/clocks.h"
 #include "hardware/spi.h"
+#include "hardware/watchdog.h"
+#ifdef PICO_DEFAULT_WS2812_PIN
+#include "hardware/pio.h"
+#include "ws2812.pio.h"
+#endif
 #include "tusb.h"
 #include "serprog.h"
 
@@ -25,17 +30,106 @@
 #define SPI_MOSI    3
 #define SPI_SCK     2
 #define SPI_BUF_SIZE 4096
+#define SPI_CHUNK_SIZE 256
 #define SPI_MAX_XFER_LEN 65536u
 #define IO_TIMEOUT_MS 2000
+#define PINS_IDLE_TIMEOUT_MS 3000
+#define WATCHDOG_TIMEOUT_MS 3000
 
 static uint8_t spi_buf[SPI_BUF_SIZE];
 static bool spi_enabled = false;
+static absolute_time_t spi_idle_deadline;
 static volatile bool spi_off_requested = false;
 static volatile bool session_aborted = false;
 static bool cdc_dtr_seen = false;
 
+#ifdef PICO_DEFAULT_WS2812_PIN
+static PIO led_pio = pio0;
+static uint led_sm = 0;
+static bool led_initialized = false;
+static bool led_target = false;
+static bool led_rendered = false;
+static absolute_time_t led_next_update;
+
+static void status_led_poll(void)
+{
+    if (!led_initialized || led_rendered == led_target) {
+        return;
+    }
+    if (!time_reached(led_next_update) || pio_sm_is_tx_fifo_full(led_pio, led_sm)) {
+        return;
+    }
+
+    // Use blue channel (lowest byte in both GRB and RGB WS2812 variants)
+    uint32_t pixel = led_target ? 0x000020u : 0x000000u;
+    pio_sm_put(led_pio, led_sm, pixel << 8u);
+    led_rendered = led_target;
+    led_next_update = make_timeout_time_us(350);
+}
+
+static void status_led_init(void)
+{
+    int sm = pio_claim_unused_sm(led_pio, false);
+    if (sm < 0 || !pio_can_add_program(led_pio, &ws2812_program)) {
+        return;
+    }
+
+    led_sm = (uint) sm;
+    uint offset = pio_add_program(led_pio, &ws2812_program);
+    ws2812_program_init(led_pio, led_sm, offset, PICO_DEFAULT_WS2812_PIN, 800000.0f);
+    sleep_us(350);
+
+    pio_sm_put(led_pio, led_sm, 0);
+    led_initialized = true;
+    led_target = false;
+    led_rendered = false;
+    led_next_update = make_timeout_time_us(350);
+}
+
+static void status_led_set(bool active)
+{
+    led_target = active;
+    status_led_poll();
+}
+#elif defined(PICO_DEFAULT_LED_PIN)
+static void status_led_poll(void)
+{
+}
+
+static void status_led_init(void)
+{
+    gpio_init(PICO_DEFAULT_LED_PIN);
+    gpio_put(PICO_DEFAULT_LED_PIN, 0);
+    gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
+}
+
+static void status_led_set(bool active)
+{
+    gpio_put(PICO_DEFAULT_LED_PIN, active);
+}
+#else
+static void status_led_poll(void)
+{
+}
+
+static void status_led_init(void)
+{
+}
+
+static void status_led_set(bool active)
+{
+    (void) active;
+}
+#endif
+
+static inline void refresh_spi_idle_deadline(void)
+{
+    spi_idle_deadline = make_timeout_time_ms(PINS_IDLE_TIMEOUT_MS);
+}
+
 static void enable_spi(uint baud)
 {
+    refresh_spi_idle_deadline();
     if (spi_enabled) {
         return;
     }
@@ -52,10 +146,15 @@ static void enable_spi(uint baud)
     gpio_set_function(SPI_SCK,  GPIO_FUNC_SPI);
 
     spi_enabled = true;
+    status_led_set(true);
 }
 
 static void disable_spi(void)
 {
+    if (spi_enabled) {
+        gpio_put(SPI_CS, 1);
+    }
+
     // Set all pins to SIO inputs
     gpio_init(SPI_CS);
     gpio_init(SPI_MISO);
@@ -71,6 +170,7 @@ static void disable_spi(void)
     // Disable SPI peripheral
     spi_deinit(SPI_IF);
     spi_enabled = false;
+    status_led_set(false);
 }
 
 static uint configure_spi_baudrate(uint want_baud)
@@ -139,12 +239,18 @@ void tud_resume_cb(void)
 }
 
 static inline void cs_select(uint cs_pin) {
+    if (!spi_enabled) {
+        return;
+    }
     sleep_us(1); // 1 microsecond delay; adjust as needed
     gpio_put(cs_pin, 0);
     sleep_us(1); // Additional delay after CS is pulled low
 }
 
 static inline void cs_deselect(uint cs_pin) {
+    if (!spi_enabled) {
+        return;
+    }
     sleep_us(1); // Delay before pulling CS high
     gpio_put(cs_pin, 1);
     sleep_us(1); // Additional delay after CS is pulled high
@@ -153,12 +259,19 @@ static inline void cs_deselect(uint cs_pin) {
 static uint8_t read_command_byte(void)
 {
     while (!tud_cdc_n_available(CDC_ITF)) {
+        watchdog_update();
+        status_led_poll();
         if (spi_off_requested) {
             spi_off_requested = false;
             disable_spi();
         }
+        if (spi_enabled && time_reached(spi_idle_deadline)) {
+            disable_spi();
+        }
         tud_task();
     }
+    watchdog_update();
+    status_led_poll();
     if (spi_off_requested) {
         spi_off_requested = false;
         disable_spi();
@@ -174,12 +287,15 @@ static bool wait_for_read(void)
 {
     absolute_time_t deadline = make_timeout_time_ms(IO_TIMEOUT_MS);
     while (!tud_cdc_n_available(CDC_ITF)) {
+        watchdog_update();
+        status_led_poll();
         tud_task();
         if (session_aborted || time_reached(deadline)) {
             spi_off_requested = true;
             return false;
         }
     }
+    watchdog_update();
     return true;
 }
 
@@ -209,6 +325,8 @@ static bool wait_for_write(void)
 {
     absolute_time_t deadline = make_timeout_time_ms(IO_TIMEOUT_MS);
     while (!tud_cdc_n_write_available(CDC_ITF)) {
+        watchdog_update();
+        status_led_poll();
         tud_cdc_n_write_flush(CDC_ITF);
         tud_task();
         if (session_aborted || time_reached(deadline)) {
@@ -216,6 +334,7 @@ static bool wait_for_write(void)
             return false;
         }
     }
+    watchdog_update();
     return true;
 }
 
@@ -341,7 +460,22 @@ static void command_loop(void)
                         ok = false;
                         break;
                     }
-                    spi_write_blocking(SPI_IF, spi_buf, cur);
+                    uint32_t off = 0;
+                    while (off < cur) {
+                        uint32_t step = MIN(cur - off, SPI_CHUNK_SIZE);
+                        spi_write_blocking(SPI_IF, spi_buf + off, step);
+                        off += step;
+                        watchdog_update();
+                        status_led_poll();
+                        tud_task();
+                        if (session_aborted) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) {
+                        break;
+                    }
                     wlen -= cur;
                 }
 
@@ -351,8 +485,20 @@ static void command_loop(void)
 
                 while (ok && rlen) {
                     uint32_t cur = MIN(rlen, sizeof(spi_buf));
-                    spi_read_blocking(SPI_IF, 0, spi_buf, cur);
-                    if (!sendbytes_blocking(spi_buf, cur)) {
+                    uint32_t off = 0;
+                    while (off < cur) {
+                        uint32_t step = MIN(cur - off, SPI_CHUNK_SIZE);
+                        spi_read_blocking(SPI_IF, 0, spi_buf + off, step);
+                        off += step;
+                        watchdog_update();
+                        status_led_poll();
+                        tud_task();
+                        if (session_aborted) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok || !sendbytes_blocking(spi_buf, cur)) {
                         ok = false;
                         break;
                     }
@@ -360,7 +506,9 @@ static void command_loop(void)
                 }
 
                 cs_deselect(SPI_CS);
-                if (!ok) {
+                if (ok) {
+                    refresh_spi_idle_deadline();
+                } else {
                     disable_spi();
                 }
                 break;
@@ -374,6 +522,9 @@ static void command_loop(void)
                 if (want_baud) {
                     // Set frequence
                     baud = configure_spi_baudrate(want_baud);
+                    if (spi_enabled) {
+                        refresh_spi_idle_deadline();
+                    }
                     // Send back actual value
                     sendbyte_blocking(S_ACK);
                     sendbytes_blocking(&baud, 4);
@@ -405,12 +556,13 @@ static void command_loop(void)
     }
 }
 
-int main()
+int main(void)
 {
-    // Setup USB
-    tusb_init();
-    // Keep SPI GPIOs in high-impedance state until flashing starts
+    // Keep SPI GPIOs in high-impedance state as early as possible
     disable_spi();
+    status_led_init();
+    tusb_init();
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
 
     command_loop();
 }

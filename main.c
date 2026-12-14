@@ -138,12 +138,18 @@ static void enable_spi(uint baud)
     gpio_init(SPI_CS);
     gpio_put(SPI_CS, 1);
     gpio_set_dir(SPI_CS, GPIO_OUT);
+    gpio_set_slew_rate(SPI_CS, GPIO_SLEW_RATE_FAST);
+    gpio_set_drive_strength(SPI_CS, GPIO_DRIVE_STRENGTH_8MA);
 
     // Setup PL022
     spi_init(SPI_IF, baud);
     gpio_set_function(SPI_MISO, GPIO_FUNC_SPI);
     gpio_set_function(SPI_MOSI, GPIO_FUNC_SPI);
     gpio_set_function(SPI_SCK,  GPIO_FUNC_SPI);
+    gpio_set_slew_rate(SPI_MOSI, GPIO_SLEW_RATE_FAST);
+    gpio_set_slew_rate(SPI_SCK,  GPIO_SLEW_RATE_FAST);
+    gpio_set_drive_strength(SPI_MOSI, GPIO_DRIVE_STRENGTH_8MA);
+    gpio_set_drive_strength(SPI_SCK,  GPIO_DRIVE_STRENGTH_8MA);
 
     spi_enabled = true;
     status_led_set(true);
@@ -161,11 +167,17 @@ static void disable_spi(void)
     gpio_init(SPI_MOSI);
     gpio_init(SPI_SCK);
 
-    // Disable all pulls
+    // Disable all pulls and restore default pad drive settings
     gpio_set_pulls(SPI_CS, 0, 0);
     gpio_set_pulls(SPI_MISO, 0, 0);
     gpio_set_pulls(SPI_MOSI, 0, 0);
     gpio_set_pulls(SPI_SCK, 0, 0);
+    gpio_set_slew_rate(SPI_CS, GPIO_SLEW_RATE_SLOW);
+    gpio_set_slew_rate(SPI_MOSI, GPIO_SLEW_RATE_SLOW);
+    gpio_set_slew_rate(SPI_SCK, GPIO_SLEW_RATE_SLOW);
+    gpio_set_drive_strength(SPI_CS, GPIO_DRIVE_STRENGTH_4MA);
+    gpio_set_drive_strength(SPI_MOSI, GPIO_DRIVE_STRENGTH_4MA);
+    gpio_set_drive_strength(SPI_SCK, GPIO_DRIVE_STRENGTH_4MA);
 
     // Disable SPI peripheral
     spi_deinit(SPI_IF);
@@ -242,18 +254,18 @@ static inline void cs_select(uint cs_pin) {
     if (!spi_enabled) {
         return;
     }
-    sleep_us(1); // 1 microsecond delay; adjust as needed
+    busy_wait_at_least_cycles(12);
     gpio_put(cs_pin, 0);
-    sleep_us(1); // Additional delay after CS is pulled low
+    busy_wait_at_least_cycles(12);
 }
 
 static inline void cs_deselect(uint cs_pin) {
     if (!spi_enabled) {
         return;
     }
-    sleep_us(1); // Delay before pulling CS high
+    busy_wait_at_least_cycles(12);
     gpio_put(cs_pin, 1);
-    sleep_us(1); // Additional delay after CS is pulled high
+    busy_wait_at_least_cycles(12);
 }
 
 static uint8_t read_command_byte(void)

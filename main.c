@@ -1,69 +1,147 @@
 /**
  * Copyright (C) 2021, Mate Kukri <km@mkukri.xyz>
  * Based on "pico-serprog" by Thomas Roth <code@stacksmashing.net>
- * 
+ *
  * Licensed under GPLv3
  *
  * Also based on stm32-vserprog:
  *  https://github.com/dword1511/stm32-vserprog
- * 
+ *
+ * Hardware target: pico_norspi_prog_ver2 (Waveshare RP2040-Zero + switched
+ * 1.8V/3.3V LDO MIC5233 + SN74AVC4T774 Ioff level-shifting transceiver).
  */
+
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "pico/stdlib.h"
 #include "pico/time.h"
 #include "hardware/clocks.h"
+#include "hardware/pio.h"
 #include "hardware/spi.h"
 #include "hardware/watchdog.h"
-#ifdef PICO_DEFAULT_WS2812_PIN
-#include "hardware/pio.h"
 #include "ws2812.pio.h"
-#endif
 #include "tusb.h"
 #include "serprog.h"
 
-#define CDC_ITF     0           // USB CDC interface no
+#ifndef PICO_DEFAULT_WS2812_PIN
+#error "This firmware targets waveshare_rp2040_zero only (PICO_DEFAULT_WS2812_PIN is required)."
+#endif
 
-#define SPI_IF      spi0        // Which PL022 to use
-#define SPI_BAUD    10000000    // Default baudrate (10 MHz)
-#define SPI_CS      5
-#define SPI_MISO    4
-#define SPI_MOSI    3
-#define SPI_SCK     2
-#define SPI_BUF_SIZE 4096
-#define SPI_CHUNK_SIZE 256
-#define SPI_MAX_XFER_LEN 65536u
-#define IO_TIMEOUT_MS 2000
+#define CDC_SERPROG_ITF      0           // USB CDC interface for flashrom serprog
+#define CDC_CTRL_ITF         1           // USB CDC interface for voltage control CLI
+
+#define SPI_IF               spi0        // Hardware PL022 instance
+#define SPI_BAUD             10000000    // Default SPI clock (10 MHz)
+#define SPI_SCK              2           // J1.3 -> U2.A1
+#define SPI_MOSI             3           // J1.4 -> U2.A2
+#define SPI_MISO             4           // J1.5 <- U2.A3
+#define SPI_CS               5           // J1.6 -> U2.A4
+
+#define PIN_EN_3V3           6           // J1.7 -> U3.A (XOR) + Q1 gate (BSS138)
+#define PIN_EN_1V8           7           // J1.8 -> U3.B (XOR)
+#define PWR_EN_MASK          ((1u << PIN_EN_3V3) | (1u << PIN_EN_1V8))
+
+#define SPI_BUF_SIZE         4096
+#define SPI_CHUNK_SIZE       256
+#define SPI_MAX_XFER_LEN     65536u
+#define IO_TIMEOUT_MS        2000
 #define PINS_IDLE_TIMEOUT_MS 3000
-#define WATCHDOG_TIMEOUT_MS 3000
+#define WATCHDOG_TIMEOUT_MS  3000
+#define PWR_SETTLE_MS        25          // MIC5233 soft-start + flash chip tVSL POR
+#define PWR_DISCHARGE_MS     80          // R7 (2.2k) discharge of C2/C4/C6 (~4.9uF)
+#define TEST_HOLD_TIMEOUT_MS 30000       // Auto-off timeout for manual multimeter test
+#define LED_WARN_MS          250
+#define CTRL_WRITE_TIMEOUT_MS 100
+
+enum pwr_mode {
+    PWR_MODE_OFF = 0,
+    PWR_MODE_1V8,
+    PWR_MODE_3V3,
+};
 
 static uint8_t spi_buf[SPI_BUF_SIZE];
 static bool spi_enabled = false;
+static enum pwr_mode selected_voltage = PWR_MODE_OFF;
+static enum pwr_mode active_voltage = PWR_MODE_OFF;
 static absolute_time_t spi_idle_deadline;
+static absolute_time_t pwr_discharge_deadline;
+static bool test_power_hold = false;
+static absolute_time_t test_power_deadline;
+
 static volatile bool spi_off_requested = false;
 static volatile bool session_aborted = false;
+static volatile bool reset_mode_requested = false;
 static bool cdc_dtr_seen = false;
 
-#ifdef PICO_DEFAULT_WS2812_PIN
+static bool led_warn_active = false;
+static absolute_time_t led_warn_until;
+
+static const char *pwr_mode_name(enum pwr_mode m)
+{
+    switch (m) {
+    case PWR_MODE_1V8:
+        return "1V8";
+    case PWR_MODE_3V3:
+        return "3V3";
+    default:
+        return "OFF";
+    }
+}
+
+static bool status_led_is_warning(void)
+{
+    if (!led_warn_active) {
+        return false;
+    }
+    if (time_reached(led_warn_until)) {
+        led_warn_active = false;
+        return false;
+    }
+    return true;
+}
+
 static PIO led_pio = pio0;
 static uint led_sm = 0;
 static bool led_initialized = false;
-static bool led_target = false;
-static bool led_rendered = false;
+static uint32_t led_rendered_pixel = 0;
 static absolute_time_t led_next_update;
+
+static uint32_t status_led_desired_pixel(void)
+{
+    // Symmetric R==G palettes look identical on both GRB and RGB WS2812 batches:
+    // - 0x202020: white flash (command rejected because voltage is OFF)
+    // - 0x000028: blue        (3.3V active)
+    // - 0x181800: yellow      (1.8V active)
+    // - 0x000000: off         (0V, U2 in Ioff Hi-Z)
+    if (status_led_is_warning()) {
+        return 0x202020u;
+    }
+    if (active_voltage == PWR_MODE_3V3) {
+        return 0x000028u;
+    }
+    if (active_voltage == PWR_MODE_1V8) {
+        return 0x181800u;
+    }
+    return 0x000000u;
+}
 
 static void status_led_poll(void)
 {
-    if (!led_initialized || led_rendered == led_target) {
+    if (!led_initialized) {
+        return;
+    }
+    uint32_t want = status_led_desired_pixel();
+    if (want == led_rendered_pixel) {
         return;
     }
     if (!time_reached(led_next_update) || pio_sm_is_tx_fifo_full(led_pio, led_sm)) {
         return;
     }
 
-    // Use blue channel (lowest byte in both GRB and RGB WS2812 variants)
-    uint32_t pixel = led_target ? 0x000020u : 0x000000u;
-    pio_sm_put(led_pio, led_sm, pixel << 8u);
-    led_rendered = led_target;
+    pio_sm_put(led_pio, led_sm, want << 8u);
+    led_rendered_pixel = want;
     led_next_update = make_timeout_time_us(350);
 }
 
@@ -81,97 +159,75 @@ static void status_led_init(void)
 
     pio_sm_put(led_pio, led_sm, 0);
     led_initialized = true;
-    led_target = false;
-    led_rendered = false;
+    led_rendered_pixel = 0;
     led_next_update = make_timeout_time_us(350);
 }
 
-static void status_led_set(bool active)
+static void status_led_warn(void)
 {
-    led_target = active;
+    led_warn_until = make_timeout_time_ms(LED_WARN_MS);
+    led_warn_active = true;
     status_led_poll();
 }
-#elif defined(PICO_DEFAULT_LED_PIN)
-static void status_led_poll(void)
-{
-}
-
-static void status_led_init(void)
-{
-    gpio_init(PICO_DEFAULT_LED_PIN);
-    gpio_put(PICO_DEFAULT_LED_PIN, 0);
-    gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
-}
-
-static void status_led_set(bool active)
-{
-    gpio_put(PICO_DEFAULT_LED_PIN, active);
-}
-#else
-static void status_led_poll(void)
-{
-}
-
-static void status_led_init(void)
-{
-}
-
-static void status_led_set(bool active)
-{
-    (void) active;
-}
-#endif
 
 static inline void refresh_spi_idle_deadline(void)
 {
     spi_idle_deadline = make_timeout_time_ms(PINS_IDLE_TIMEOUT_MS);
 }
 
-static void enable_spi(uint baud)
+static void wait_until_servicing(absolute_time_t target)
 {
-    refresh_spi_idle_deadline();
-    if (spi_enabled) {
-        return;
+    while (!time_reached(target)) {
+        watchdog_update();
+        status_led_poll();
+        tud_task();
+        sleep_us(200);
     }
+    watchdog_update();
+    status_led_poll();
+}
 
-    // Setup chip select GPIO
-    gpio_init(SPI_CS);
-    gpio_put(SPI_CS, 1);
-    gpio_set_dir(SPI_CS, GPIO_OUT);
-    gpio_set_slew_rate(SPI_CS, GPIO_SLEW_RATE_FAST);
-    gpio_set_drive_strength(SPI_CS, GPIO_DRIVE_STRENGTH_8MA);
+static void board_power_pins_init(void)
+{
+    gpio_init_mask(PWR_EN_MASK);
+    gpio_put_masked(PWR_EN_MASK, 0);
+    gpio_set_dir_out_masked(PWR_EN_MASK);
+    selected_voltage = PWR_MODE_OFF;
+    active_voltage = PWR_MODE_OFF;
+    pwr_discharge_deadline = make_timeout_time_ms(PWR_DISCHARGE_MS);
+}
 
-    // Setup PL022
-    spi_init(SPI_IF, baud);
-    gpio_set_function(SPI_MISO, GPIO_FUNC_SPI);
-    gpio_set_function(SPI_MOSI, GPIO_FUNC_SPI);
-    gpio_set_function(SPI_SCK,  GPIO_FUNC_SPI);
-    gpio_set_slew_rate(SPI_MOSI, GPIO_SLEW_RATE_FAST);
-    gpio_set_slew_rate(SPI_SCK,  GPIO_SLEW_RATE_FAST);
-    gpio_set_drive_strength(SPI_MOSI, GPIO_DRIVE_STRENGTH_8MA);
-    gpio_set_drive_strength(SPI_SCK,  GPIO_DRIVE_STRENGTH_8MA);
-
-    spi_enabled = true;
-    status_led_set(true);
+static void power_off_vcc_sw(void)
+{
+    gpio_put_masked(PWR_EN_MASK, 0);
+    if (active_voltage != PWR_MODE_OFF) {
+        pwr_discharge_deadline = make_timeout_time_ms(PWR_DISCHARGE_MS);
+        active_voltage = PWR_MODE_OFF;
+    }
+    status_led_poll();
 }
 
 static void disable_spi(void)
 {
     if (spi_enabled) {
         gpio_put(SPI_CS, 1);
+        busy_wait_at_least_cycles(12);
     }
 
-    // Set all pins to SIO inputs
+    // Cut VCC_SW to 0V -> U2 B-port enters hardware Ioff Hi-Z isolation
+    power_off_vcc_sw();
+
+    // Keep U2 A-port CMOS inputs at defined idle logic levels (VCCA = +3.3V)
     gpio_init(SPI_CS);
     gpio_init(SPI_MISO);
     gpio_init(SPI_MOSI);
     gpio_init(SPI_SCK);
 
-    // Disable all pulls and restore default pad drive settings
-    gpio_set_pulls(SPI_CS, 0, 0);
-    gpio_set_pulls(SPI_MISO, 0, 0);
-    gpio_set_pulls(SPI_MOSI, 0, 0);
-    gpio_set_pulls(SPI_SCK, 0, 0);
+    gpio_set_pulls(SPI_CS, true, false);    // U2.A4 = HIGH (CS# deselected)
+    gpio_set_pulls(SPI_MISO, false, false); // U2.A3 pulled low externally by R9 (10k)
+    gpio_set_pulls(SPI_MOSI, false, true);  // U2.A2 = LOW
+    gpio_set_pulls(SPI_SCK, false, true);   // U2.A1 = LOW
+
     gpio_set_slew_rate(SPI_CS, GPIO_SLEW_RATE_SLOW);
     gpio_set_slew_rate(SPI_MOSI, GPIO_SLEW_RATE_SLOW);
     gpio_set_slew_rate(SPI_SCK, GPIO_SLEW_RATE_SLOW);
@@ -179,10 +235,83 @@ static void disable_spi(void)
     gpio_set_drive_strength(SPI_MOSI, GPIO_DRIVE_STRENGTH_4MA);
     gpio_set_drive_strength(SPI_SCK, GPIO_DRIVE_STRENGTH_4MA);
 
-    // Disable SPI peripheral
     spi_deinit(SPI_IF);
     spi_enabled = false;
-    status_led_set(false);
+    test_power_hold = false;
+    status_led_poll();
+}
+
+static bool enable_spi(uint baud)
+{
+    if (selected_voltage != PWR_MODE_1V8 && selected_voltage != PWR_MODE_3V3) {
+        status_led_warn();
+        return false;
+    }
+
+    refresh_spi_idle_deadline();
+    if (spi_enabled && active_voltage == selected_voltage) {
+        return true;
+    }
+
+    // Never step directly between 3.3V and 1.8V; always discharge through 0V first
+    if (active_voltage != PWR_MODE_OFF && active_voltage != selected_voltage) {
+        if (spi_enabled) {
+            gpio_put(SPI_CS, 1);
+            busy_wait_at_least_cycles(12);
+        }
+        power_off_vcc_sw();
+        spi_deinit(SPI_IF);
+        spi_enabled = false;
+    }
+
+    // Wait for R7 (2.2k) to bleed off any residual charge on VCC_SW
+    wait_until_servicing(pwr_discharge_deadline);
+
+    // Pre-drive SPI idle state on U2 A-port BEFORE turning on VCC_SW
+    gpio_init(SPI_CS);
+    gpio_set_pulls(SPI_CS, true, false);
+    gpio_put(SPI_CS, 1);
+    gpio_set_dir(SPI_CS, GPIO_OUT);
+    gpio_set_slew_rate(SPI_CS, GPIO_SLEW_RATE_SLOW);
+    gpio_set_drive_strength(SPI_CS, GPIO_DRIVE_STRENGTH_4MA);
+
+    spi_init(SPI_IF, baud);
+    gpio_set_function(SPI_MISO, GPIO_FUNC_SPI);
+    gpio_set_function(SPI_MOSI, GPIO_FUNC_SPI);
+    gpio_set_function(SPI_SCK,  GPIO_FUNC_SPI);
+    gpio_set_pulls(SPI_MISO, false, false);
+    gpio_set_pulls(SPI_MOSI, false, false);
+    gpio_set_pulls(SPI_SCK,  false, false);
+    gpio_set_slew_rate(SPI_MOSI, GPIO_SLEW_RATE_SLOW);
+    gpio_set_slew_rate(SPI_SCK,  GPIO_SLEW_RATE_SLOW);
+    gpio_set_drive_strength(SPI_MOSI, GPIO_DRIVE_STRENGTH_4MA);
+    gpio_set_drive_strength(SPI_SCK,  GPIO_DRIVE_STRENGTH_4MA);
+
+    // Atomically enable target LDO voltage via U3 XOR + Q1
+    uint32_t en_bits = (selected_voltage == PWR_MODE_3V3)
+                       ? (1u << PIN_EN_3V3)
+                       : (1u << PIN_EN_1V8);
+    gpio_put_masked(PWR_EN_MASK, en_bits);
+    active_voltage = selected_voltage;
+    status_led_poll();
+
+    // Allow LDO output and target flash chip Power-On Reset (tVSL) to settle
+    wait_until_servicing(make_timeout_time_ms(PWR_SETTLE_MS));
+
+    if (!test_power_hold && (session_aborted || spi_off_requested || reset_mode_requested)) {
+        if (reset_mode_requested) {
+            reset_mode_requested = false;
+            selected_voltage = PWR_MODE_OFF;
+        }
+        spi_off_requested = false;
+        disable_spi();
+        return false;
+    }
+
+    spi_enabled = true;
+    refresh_spi_idle_deadline();
+    status_led_poll();
+    return true;
 }
 
 static uint configure_spi_baudrate(uint want_baud)
@@ -212,7 +341,7 @@ static uint configure_spi_baudrate(uint want_baud)
 void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
 {
     (void) rts;
-    if (itf != CDC_ITF) {
+    if (itf != CDC_SERPROG_ITF) {
         return;
     }
     if (dtr) {
@@ -234,6 +363,7 @@ void tud_mount_cb(void)
 void tud_umount_cb(void)
 {
     cdc_dtr_seen = false;
+    reset_mode_requested = true;
     spi_off_requested = true;
     session_aborted = true;
 }
@@ -241,6 +371,7 @@ void tud_umount_cb(void)
 void tud_suspend_cb(bool remote_wakeup)
 {
     (void) remote_wakeup;
+    reset_mode_requested = true;
     spi_off_requested = true;
     session_aborted = true;
 }
@@ -250,7 +381,138 @@ void tud_resume_cb(void)
     session_aborted = false;
 }
 
-static inline void cs_select(uint cs_pin) {
+static void ctrl_send_str(const char *s)
+{
+    size_t len = strlen(s);
+    const uint8_t *p = (const uint8_t *) s;
+    absolute_time_t deadline = make_timeout_time_ms(CTRL_WRITE_TIMEOUT_MS);
+
+    while (len > 0) {
+        watchdog_update();
+        status_led_poll();
+        uint32_t avail = tud_cdc_n_write_available(CDC_CTRL_ITF);
+        if (avail == 0) {
+            tud_cdc_n_write_flush(CDC_CTRL_ITF);
+            tud_task();
+            if (time_reached(deadline)) {
+                break;
+            }
+            continue;
+        }
+        uint32_t w = tud_cdc_n_write(CDC_CTRL_ITF, p, len);
+        p += w;
+        len -= w;
+    }
+    tud_cdc_n_write_flush(CDC_CTRL_ITF);
+}
+
+static void ctrl_handle_command(char *cmd, uint current_baud)
+{
+    while (*cmd == ' ' || *cmd == '\t') {
+        cmd++;
+    }
+    size_t n = strlen(cmd);
+    while (n > 0 && (cmd[n - 1] == ' ' || cmd[n - 1] == '\t')) {
+        cmd[--n] = '\0';
+    }
+    if (n == 0) {
+        return;
+    }
+
+    char resp[128];
+
+    if (strcmp(cmd, "1v8") == 0 || strcmp(cmd, "1.8v") == 0 || strcmp(cmd, "1.8") == 0 ||
+        strcmp(cmd, "set 1v8") == 0 || strcmp(cmd, "mode 1v8") == 0) {
+        disable_spi();
+        selected_voltage = PWR_MODE_1V8;
+        ctrl_send_str("OK MODE=1V8 ACTIVE=OFF\r\n");
+    } else if (strcmp(cmd, "3v3") == 0 || strcmp(cmd, "3.3v") == 0 || strcmp(cmd, "3.3") == 0 ||
+               strcmp(cmd, "set 3v3") == 0 || strcmp(cmd, "mode 3v3") == 0) {
+        disable_spi();
+        selected_voltage = PWR_MODE_3V3;
+        ctrl_send_str("OK MODE=3V3 ACTIVE=OFF\r\n");
+    } else if (strcmp(cmd, "off") == 0 || strcmp(cmd, "0") == 0 ||
+               strcmp(cmd, "set off") == 0 || strcmp(cmd, "mode off") == 0) {
+        selected_voltage = PWR_MODE_OFF;
+        disable_spi();
+        ctrl_send_str("OK MODE=OFF ACTIVE=OFF\r\n");
+    } else if (strcmp(cmd, "test 1v8") == 0 || strcmp(cmd, "test 1.8v") == 0 || strcmp(cmd, "test 1.8") == 0) {
+        selected_voltage = PWR_MODE_1V8;
+        test_power_hold = true;
+        test_power_deadline = make_timeout_time_ms(TEST_HOLD_TIMEOUT_MS);
+        if (enable_spi(current_baud)) {
+            ctrl_send_str("OK MODE=1V8 ACTIVE=1V8 TEST=1\r\n");
+        } else {
+            ctrl_send_str("ERR POWER_ON_ABORTED\r\n");
+        }
+    } else if (strcmp(cmd, "test 3v3") == 0 || strcmp(cmd, "test 3.3v") == 0 || strcmp(cmd, "test 3.3") == 0) {
+        selected_voltage = PWR_MODE_3V3;
+        test_power_hold = true;
+        test_power_deadline = make_timeout_time_ms(TEST_HOLD_TIMEOUT_MS);
+        if (enable_spi(current_baud)) {
+            ctrl_send_str("OK MODE=3V3 ACTIVE=3V3 TEST=1\r\n");
+        } else {
+            ctrl_send_str("ERR POWER_ON_ABORTED\r\n");
+        }
+    } else if (strcmp(cmd, "test off") == 0 || strcmp(cmd, "test 0") == 0) {
+        disable_spi();
+        snprintf(resp, sizeof(resp), "OK MODE=%s ACTIVE=OFF TEST=0\r\n", pwr_mode_name(selected_voltage));
+        ctrl_send_str(resp);
+    } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "?") == 0) {
+        snprintf(resp, sizeof(resp),
+                 "OK MODE=%s ACTIVE=%s SPI=%d FREQ=%u TEST=%d\r\n",
+                 pwr_mode_name(selected_voltage),
+                 pwr_mode_name(active_voltage),
+                 spi_enabled ? 1 : 0,
+                 current_baud,
+                 test_power_hold ? 1 : 0);
+        ctrl_send_str(resp);
+    } else if (strcmp(cmd, "ping") == 0) {
+        ctrl_send_str("OK PONG HW=VER2 FW=0.2\r\n");
+    } else if (strcmp(cmd, "help") == 0) {
+        ctrl_send_str("CMDS: 1v8 | 3v3 | off | status | ping | test 1v8 | test 3v3 | test off\r\nOK HELP\r\n");
+    } else {
+        ctrl_send_str("ERR UNKNOWN_CMD\r\n");
+    }
+}
+
+static void ctrl_cdc_task(uint current_baud)
+{
+    static char ctrl_line[64];
+    static size_t ctrl_len = 0;
+    static bool ctrl_overflow = false;
+
+    while (tud_cdc_n_available(CDC_CTRL_ITF)) {
+        char ch = 0;
+        if (tud_cdc_n_read(CDC_CTRL_ITF, &ch, 1) != 1) {
+            break;
+        }
+        if (ch == '\r' || ch == '\n') {
+            if (ctrl_overflow) {
+                ctrl_overflow = false;
+                ctrl_len = 0;
+                ctrl_send_str("ERR LINE_TOO_LONG\r\n");
+            } else if (ctrl_len > 0) {
+                ctrl_line[ctrl_len] = '\0';
+                ctrl_len = 0;
+                ctrl_handle_command(ctrl_line, current_baud);
+            }
+        } else if (ch == '\b' || ch == 0x7F) {
+            if (!ctrl_overflow && ctrl_len > 0) {
+                ctrl_len--;
+            }
+        } else if (!ctrl_overflow) {
+            if (ctrl_len + 1 < sizeof(ctrl_line)) {
+                ctrl_line[ctrl_len++] = (char) tolower((unsigned char) ch);
+            } else {
+                ctrl_overflow = true;
+            }
+        }
+    }
+}
+
+static inline void cs_select(uint cs_pin)
+{
     if (!spi_enabled) {
         return;
     }
@@ -259,7 +521,8 @@ static inline void cs_select(uint cs_pin) {
     busy_wait_at_least_cycles(12);
 }
 
-static inline void cs_deselect(uint cs_pin) {
+static inline void cs_deselect(uint cs_pin)
+{
     if (!spi_enabled) {
         return;
     }
@@ -268,37 +531,50 @@ static inline void cs_deselect(uint cs_pin) {
     busy_wait_at_least_cycles(12);
 }
 
-static uint8_t read_command_byte(void)
+static void service_idle_housekeeping(uint current_baud)
 {
-    while (!tud_cdc_n_available(CDC_ITF)) {
-        watchdog_update();
-        status_led_poll();
-        if (spi_off_requested) {
-            spi_off_requested = false;
-            disable_spi();
-        }
-        if (spi_enabled && time_reached(spi_idle_deadline)) {
-            disable_spi();
-        }
-        tud_task();
-    }
     watchdog_update();
     status_led_poll();
-    if (spi_off_requested) {
+    if (reset_mode_requested) {
+        reset_mode_requested = false;
         spi_off_requested = false;
+        selected_voltage = PWR_MODE_OFF;
         disable_spi();
     }
+    if (spi_off_requested) {
+        spi_off_requested = false;
+        if (!test_power_hold) {
+            disable_spi();
+        }
+    }
+    if (test_power_hold) {
+        if (time_reached(test_power_deadline)) {
+            disable_spi();
+        }
+    } else if (spi_enabled && time_reached(spi_idle_deadline)) {
+        disable_spi();
+    }
+    ctrl_cdc_task(current_baud);
+}
+
+static uint8_t read_command_byte(uint current_baud)
+{
+    while (!tud_cdc_n_available(CDC_SERPROG_ITF)) {
+        service_idle_housekeeping(current_baud);
+        tud_task();
+    }
+    service_idle_housekeeping(current_baud);
     session_aborted = false;
 
     uint8_t b = 0;
-    tud_cdc_n_read(CDC_ITF, &b, 1);
+    tud_cdc_n_read(CDC_SERPROG_ITF, &b, 1);
     return b;
 }
 
 static bool wait_for_read(void)
 {
     absolute_time_t deadline = make_timeout_time_ms(IO_TIMEOUT_MS);
-    while (!tud_cdc_n_available(CDC_ITF)) {
+    while (!tud_cdc_n_available(CDC_SERPROG_ITF)) {
         watchdog_update();
         status_led_poll();
         tud_task();
@@ -318,7 +594,7 @@ static inline bool readbytes_blocking(void *b, uint32_t len)
         if (!wait_for_read()) {
             return false;
         }
-        uint32_t r = tud_cdc_n_read(CDC_ITF, p, len);
+        uint32_t r = tud_cdc_n_read(CDC_SERPROG_ITF, p, len);
         p += r;
         len -= r;
     }
@@ -330,16 +606,16 @@ static inline bool readbyte_blocking(uint8_t *b)
     if (!wait_for_read()) {
         return false;
     }
-    return tud_cdc_n_read(CDC_ITF, b, 1) == 1;
+    return tud_cdc_n_read(CDC_SERPROG_ITF, b, 1) == 1;
 }
 
 static bool wait_for_write(void)
 {
     absolute_time_t deadline = make_timeout_time_ms(IO_TIMEOUT_MS);
-    while (!tud_cdc_n_write_available(CDC_ITF)) {
+    while (!tud_cdc_n_write_available(CDC_SERPROG_ITF)) {
         watchdog_update();
         status_led_poll();
-        tud_cdc_n_write_flush(CDC_ITF);
+        tud_cdc_n_write_flush(CDC_SERPROG_ITF);
         tud_task();
         if (session_aborted || time_reached(deadline)) {
             spi_off_requested = true;
@@ -357,7 +633,7 @@ static inline bool sendbytes_blocking(const void *b, uint32_t len)
         if (!wait_for_write()) {
             return false;
         }
-        uint32_t w = tud_cdc_n_write(CDC_ITF, p, len);
+        uint32_t w = tud_cdc_n_write(CDC_SERPROG_ITF, p, len);
         p += w;
         len -= w;
     }
@@ -369,7 +645,7 @@ static inline bool sendbyte_blocking(uint8_t b)
     if (!wait_for_write()) {
         return false;
     }
-    return tud_cdc_n_write(CDC_ITF, &b, 1) == 1;
+    return tud_cdc_n_write(CDC_SERPROG_ITF, &b, 1) == 1;
 }
 
 static void command_loop(void)
@@ -377,7 +653,7 @@ static void command_loop(void)
     uint baud = SPI_BAUD;
 
     for (;;) {
-        switch (read_command_byte()) {
+        switch (read_command_byte(baud)) {
         case S_CMD_NOP:
             sendbyte_blocking(S_ACK);
             break;
@@ -461,8 +737,25 @@ static void command_loop(void)
                     break;
                 }
 
+                test_power_hold = false;
+                if (!enable_spi(baud)) {
+                    // Drain wlen payload bytes so serial framing stays synchronized
+                    bool drained = true;
+                    while (wlen) {
+                        uint32_t cur = MIN(wlen, sizeof(spi_buf));
+                        if (!readbytes_blocking(spi_buf, cur)) {
+                            drained = false;
+                            break;
+                        }
+                        wlen -= cur;
+                    }
+                    if (drained) {
+                        sendbyte_blocking(S_NAK);
+                    }
+                    break;
+                }
+
                 // Perform SPI operation
-                enable_spi(baud);
                 cs_select(SPI_CS);
 
                 bool ok = true;
@@ -532,12 +825,10 @@ static void command_loop(void)
                     break;
                 }
                 if (want_baud) {
-                    // Set frequence
                     baud = configure_spi_baudrate(want_baud);
                     if (spi_enabled) {
                         refresh_spi_idle_deadline();
                     }
-                    // Send back actual value
                     sendbyte_blocking(S_ACK);
                     sendbytes_blocking(&baud, 4);
                 } else {
@@ -552,11 +843,17 @@ static void command_loop(void)
                 if (!readbyte_blocking(&state)) {
                     break;
                 }
-                if (state)
-                    enable_spi(baud);
-                else
+                if (state) {
+                    test_power_hold = false;
+                    if (enable_spi(baud)) {
+                        sendbyte_blocking(S_ACK);
+                    } else {
+                        sendbyte_blocking(S_NAK);
+                    }
+                } else {
                     disable_spi();
-                sendbyte_blocking(S_ACK);
+                    sendbyte_blocking(S_ACK);
+                }
                 break;
             }
         default:
@@ -564,13 +861,14 @@ static void command_loop(void)
             break;
         }
 
-        tud_cdc_n_write_flush(CDC_ITF);
+        tud_cdc_n_write_flush(CDC_SERPROG_ITF);
     }
 }
 
 int main(void)
 {
-    // Keep SPI GPIOs in high-impedance state as early as possible
+    // Force EN_3V3=0, EN_1V8=0 (VCC_SW = 0V, U2 in Ioff Hi-Z) immediately on boot
+    board_power_pins_init();
     disable_spi();
     status_led_init();
     tusb_init();

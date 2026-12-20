@@ -4,7 +4,7 @@ set -euo pipefail
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="${BUILD_DIR:-$BASE_DIR/build}"
 PICO_SDK_DIR="${PICO_SDK_PATH:-$BASE_DIR/pico-sdk}"
-PICO_BOARD_NAME="${PICO_BOARD:-waveshare_rp2040_zero}"
+PICO_BOARD_NAME="waveshare_rp2040_zero"
 
 main() {
 	if [ ! -f "$PICO_SDK_DIR/pico_sdk_init.cmake" ]; then

@@ -1,102 +1,203 @@
-# pico-serprog
+# pico-serprog (`pico_norspi_prog_ver2`)
 
-Serprog SPI flash programmer firmware for RP2040 boards (default target:
-**Waveshare RP2040-Zero**, also supports Raspberry Pi Pico).
+Custom **1.8 V / 3.3 V** SPI NOR flash programmer built around the **Waveshare
+RP2040-Zero** and the `pico_norspi_prog_ver2` carrier PCB (`45 × 35 mm`,
+2-layer). It is designed to stay permanently connected to a motherboard's SPI
+flash ISP header without backfeeding or blocking normal system boot.
+
+- Switched **1.8 V / 3.3 V** supply (`MIC5233YM5-TR` adjustable LDO + `BSS138`
+  feedback switch)
+- Hardware **XOR interlock** (`SN74LVC1G86DBVR`): invalid `(0, 0)` and `(1, 1)`
+  control states keep the LDO disabled
+- True **`Ioff` Hi-Z bus isolation** (`SN74AVC4T774PWR` dual-supply transceiver)
+  whenever `VCC_SW = 0 V`
+- **Dual USB CDC ACM** interface: dedicated pure `serprog` data port for
+  unmodified `flashrom` + ASCII control port for explicit voltage selection
+- EasyEDA Pro hardware project:
+  [`ProPrj_pico_norspi_prog_ver2_2026-12-20.epro2`](ProPrj_pico_norspi_prog_ver2_2026-12-20.epro2)
+
+> [!IMPORTANT]
+> Firmware builds **exclusively for `waveshare_rp2040_zero`** mounted on
+> `pico_norspi_prog_ver2`. Base Raspberry Pi Pico builds are no longer
+> supported and are rejected by `CMakeLists.txt` and `main.c`.
+
 Based on `pico-serprog` by Thomas Roth (`stacksmashing`), improved by
 Mate Kukri (`kukrimate`).
 
-## GPIO Safety & Idle Behavior
+## Architecture
 
-This firmware is designed to stay physically connected to a motherboard's SPI
-flash bus without blocking normal system boot:
-
-- **High-impedance by default**: Immediately at boot, `GP2`–`GP5` are placed
-  into `GPIO_IN` (Hi-Z) with internal pull-up and pull-down resistors disabled
-  and `spi0` held in reset.
-- **Activated only during flashing**: SPI outputs (`CS`, `MOSI`, `SCK`) are
-  enabled only on `S_CMD_S_PIN_STATE(1)` (sent by `flashrom` before chip
-  access) or when an SPI transfer (`S_CMD_O_SPIOP`) starts.
-- **Automatic release**: SPI GPIOs automatically return to Hi-Z on:
-  - `S_CMD_S_PIN_STATE(0)` (sent by `flashrom` on exit)
-  - serial port close (`DTR` drop), USB unmount, or USB suspend
-  - **3 seconds** of inactivity between SPI commands
-  - **3-second hardware watchdog** reset if the firmware ever stalls
-- **Status LED**:
-  - Waveshare RP2040-Zero (`GP16` WS2812): **Blue** when SPI GPIOs are active,
-    **OFF** when in Hi-Z.
-  - Raspberry Pi Pico (`GP25`): **ON** when SPI GPIOs are active, **OFF** when
-    in Hi-Z.
-
-> [!CAUTION]
-> **Hardware notes for in-circuit permanent wiring:**
-> 1. RP2040 GPIOs are **not fail-safe** when RP2040 is unpowered (`VDDIO = 0V`):
->    external 3.3V signals on the motherboard SPI bus will clamp through internal
->    ESD diodes unless the RP2040 remains USB-powered or is isolated via an
->    `Ioff`-capable tri-state buffer (e.g., `74LVC125` / `74LVC1G125`).
-> 2. Never run `flashrom` while the motherboard itself is actively driving the
->    SPI bus. Adding `100–330 Ω` series resistors on `SCK`, `MOSI`, `MISO`, and
->    `CS` provides extra protection against accidental bus contention.
-> 3. During the brief RP2040 boot ROM window right at power-on (before `main()`
->    runs), RP2040 pads have weak default pull-downs until firmware disables them.
-
-## Pinout
-
-| SPI Function | RP2040 GPIO | Pico Physical Pin |
-|--------------|-------------|-------------------|
-| CS           | GP5         | Pin 7             |
-| MISO         | GP4         | Pin 6             |
-| MOSI         | GP3         | Pin 5             |
-| SCK          | GP2         | Pin 4             |
-
-Note: `GP2`–`GP5` are located directly along the right-hand header edge on the
-Waveshare RP2040-Zero as well.
-
-![Pico pinout](pinout.png)
-
-## Compiling
-
-Requires `cmake`, `make`, `arm-none-eabi-gcc`, and `pico-sdk` (v1.5.1 recommended):
-
-```bash
-# Using build.sh (fetches pico-sdk v1.5.1 if PICO_SDK_PATH is not set)
-./build.sh
-
-# Or manually (defaults to PICO_BOARD=waveshare_rp2040_zero)
-cmake -B build -DPICO_SDK_PATH=/path/to/pico-sdk
-cmake --build build -j"$(nproc)"
-
-# For standard Raspberry Pi Pico:
-cmake -B build -DPICO_SDK_PATH=/path/to/pico-sdk -DPICO_BOARD=pico
-cmake --build build -j"$(nproc)"
+```mermaid
+flowchart LR
+    HOST["Host PC (USB)"] -->|"CDC 0: Serprog Data"| MCU["Waveshare RP2040-Zero"]
+    HOST -->|"CDC 1: Serprog Control"| MCU
+    MCU -->|"GP6 EN_3V3 / GP7 EN_1V8"| XOR["U3 SN74LVC1G86 (XOR)"]
+    XOR -->|"LDO_EN"| LDO["U1 MIC5233YM5 (LDO)"]
+    MCU -->|"GP6 EN_3V3"| Q1["Q1 BSS138 (R6 switch)"]
+    Q1 --> LDO
+    LDO -->|"VCC_SW (0 / 1.8 / 3.3 V)"| R7["R7 2.2 kΩ bleed"]
+    LDO -->|"VCC_SW"| BUF["U2 SN74AVC4T774 (Ioff)"]
+    MCU -->|"GP2-GP5 SPI (3.3 V)"| BUF
+    BUF -->|"22 Ω R10-R13"| J2["J2 2x4 ISP Header"]
+    LDO -->|"VCC_SW"| J2
 ```
 
-On CMake 4.x with `pico-sdk` 1.5.x, prefix commands with
-`CMAKE_POLICY_VERSION_MINIMUM=3.5` (handled automatically by `./build.sh`).
+### Schematic
 
-Hold the `BOOT` / `BOOTSEL` button while plugging in USB, then copy
-`build/pico_serprog.uf2` onto the `RPI-RP2` drive.
+![pico_norspi_prog_ver2 Schematic](docs/schematic.png)
+
+### PCB Layout (Top & Bottom Copper)
+
+![pico_norspi_prog_ver2 PCB Layout](docs/pcb.png)
+
+## Hardware Overview
+
+### Voltage Switching Truth Table
+
+`U3` (`SN74LVC1G86DBVR`) drives `LDO_EN = EN_3V3 ^ EN_1V8`. Pull-downs `R1`,
+`R2`, and `R3` (`10 kΩ`) keep `U1` disabled during power-up before firmware
+starts. `R7` (`2.2 kΩ`) discharges `C2 (4.7 µF) + C4 (100 nF) + C6 (100 nF)`
+when turned off ($\tau \approx 10.8\text{ ms}$).
+
+| `EN_3V3` (`GP6`) | `EN_1V8` (`GP7`) | `LDO_EN` | `Q1` (`BSS138`) | `VCC_SW` Output | `U2` B-Port State |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| `0` | `0` | `0` | OFF | **`0 V`** (discharged via `R7`) | **`Ioff` Hi-Z** |
+| `0` | `1` | `1` | OFF | **`~1.80 V`** ($R_4 = 10\text{ k}\Omega, R_5 = 22\text{ k}\Omega$) | Active `1.8 V` |
+| `1` | `0` | `1` | ON | **`~3.32 V`** ($R_4 = 10\text{ k}\Omega, R_5 \parallel R_6 \approx 5.97\text{ k}\Omega$) | Active `3.3 V` |
+| `1` | `1` | `0` | ON | **`0 V`** (hardware interlock) | **`Ioff` Hi-Z** |
+
+### Key Components (BOM Summary)
+
+| Designator | Part / Value | Role |
+|---|---|---|
+| `U1` | `MIC5233YM5-TR` (100 mA max) | Adjustable LDO generating `VCC_SW` from `+5V` (schematic symbol pin 4 is labeled `BYP`, which is `ADJ` on the adjustable part) |
+| `U2` | `SN74AVC4T774PWR` | 4-bit dual-supply transceiver (`VCCA=+3V3`, `VCCB=VCC_SW`, `OE#=GND`) with hardware `Ioff` isolation when `VCC_SW = 0 V` |
+| `U3` | `SN74LVC1G86DBVR` | XOR interlock gate (`LDO_EN = EN_3V3 ^ EN_1V8`) |
+| `Q1` | `BSS138` | N-channel MOSFET switching `R6` (`8.2 kΩ`) in parallel with `R5` (`22 kΩ`) for `3.3 V` mode |
+| `R1`–`R3` | `10 kΩ` | Pull-downs on `EN_3V3`, `EN_1V8`, `LDO_EN` (fail-safe OFF before MCU boot) |
+| `R4`, `R5`, `R6` | `10 kΩ`, `22 kΩ`, `8.2 kΩ` | `U1` feedback divider (`1.24 V` reference → `1.804 V` / `3.316 V`) |
+| `R7` | `2.2 kΩ` | Active bleed resistor discharging `VCC_SW` to `0 V` |
+| `R8` | `10 kΩ` | Pull-up on `MISO_B` to `VCC_SW` |
+| `R9` | `10 kΩ` | Pull-down on `SPI_MISO_IN` (`GP4`) to `GND` |
+| `R10`–`R13` | `22 Ω` | Series damping resistors on `SCK`, `MOSI`, `CS`, `MISO` |
+| `C1`, `C2` | `4.7 µF` | Input (`+5V`) and output (`VCC_SW`) LDO capacitors |
+| `C3`–`C6` | `100 nF` | Local decoupling on `+3V3` (`C3`, `C5`) and `VCC_SW` (`C4`, `C6`) |
+| `J0`, `J1` | `1×9` headers | Waveshare RP2040-Zero socket (left/right edges, USB-C facing up) |
+| `J2` | `2×4` header | Target SPI NOR flash ISP output |
+
+> [!CAUTION]
+> `U1` (`MIC5233YM5-TR`) is rated up to **100 mA** max. Connect `VCC_SW` only to
+> an isolated flash `VCC` pin / ISP header (with a blocking diode on the
+> motherboard), and never flash while the motherboard itself is powered on and
+> driving the SPI bus.
+
+## Pinout (`Waveshare RP2040-Zero` ↔ `pico_norspi_prog_ver2`)
+
+| RP2040-Zero Pad | Carrier Header | Net | Function | Output `J2` (2×4) |
+|---|---|---|---|---|
+| `5V` | `J0.1` | `+5V` | `U1` LDO input | `J2.1`: `VCC_SW` (`0 / 1.8 / 3.3 V`) |
+| `GND` | `J0.2` | `GND` | Common ground | `J2.2`: `GND` |
+| `3V3` | `J0.3` | `+3V3` | `U2.VCCA`, `U3.VCC` | — |
+| `GP2` | `J1.3` | `SPI_SCK_IN` | `U2.A1 → B1 → R10 (22 Ω)` | `J2.4`: `SPI_SCK_OUT` |
+| `GP3` | `J1.4` | `SPI_MOSI_IN` | `U2.A2 → B2 → R11 (22 Ω)` | `J2.6`: `SPI_MOSI_OUT` |
+| `GP4` | `J1.5` | `SPI_MISO_IN` | `U2.A3 ← B3 ← R13 (22 Ω)` | `J2.5`: `SPI_MISO_OUT` |
+| `GP5` | `J1.6` | `SPI_CS_IN` | `U2.A4 → B4 → R12 (22 Ω)` | `J2.3`: `SPI_CS_OUT` |
+| `GP6` | `J1.7` | `EN_3V3` | `U3.A` + `Q1` gate (`3.3 V`) | `J2.7`, `J2.8`: `NC` |
+| `GP7` | `J1.8` | `EN_1V8` | `U3.B` (`1.8 V`) | — |
+
+Unused header pins: `J0.4–9` (`NC`), `J1.1–2` (`NC`), `J1.9` (`NC`), `J2.7–8` (`NC`).
+
+## Firmware Safety & Isolation Behavior
+
+- **`0 V` & `Ioff` Hi-Z by default**: First thing in `main()`, firmware drives
+  `(EN_3V3, EN_1V8) = (0, 0)` atomically via `gpio_put_masked()`. `U2` A-port
+  inputs stay at defined idle CMOS levels (`CS` pulled up, `SCK`/`MOSI` pulled
+  down, `MISO` pulled down externally by `R9`).
+- **Explicit voltage selection required (`MODE=OFF` default)**: At boot and
+  after USB unmount/suspend, the selected voltage preset is `OFF`. If `flashrom`
+  runs before `1v8` or `3v3` is selected on the control port, firmware keeps
+  `VCC_SW = 0 V`, flashes the LED white, and responds `S_NAK` (draining any
+  `S_CMD_O_SPIOP` payload bytes to preserve framing).
+- **Safe power sequencing**: `VCC_SW` never steps directly between `3.3 V` and
+  `1.8 V`. Every turn-on or rail change enforces an **`80 ms` discharge wait** at
+  `0 V`, pre-drives SPI idle levels (`CS=1`) on `U2.A`, enables the LDO, and
+  waits **`25 ms`** for LDO ramp and target flash POR (`tVSL`).
+- **Automatic shutoff**: `VCC_SW` returns to `0 V` automatically on:
+  - `S_CMD_S_PIN_STATE(0)` (sent by `flashrom` on exit)
+  - `CDC 0` port close (`DTR` drop), USB unmount, or USB suspend
+  - **3 seconds** of inactivity between SPI commands
+  - **3-second hardware watchdog** reset if firmware ever stalls
+
+### WS2812 Status LED (`GP16`)
+
+| LED Color | State |
+|---|---|
+| **OFF** | `VCC_SW = 0 V`, `U2` in `Ioff` Hi-Z (safe for motherboard power-on) |
+| **Yellow** | `VCC_SW = 1.8 V` active |
+| **Blue** | `VCC_SW = 3.3 V` active |
+| **White flash** (250 ms) | SPI command rejected because voltage mode is `OFF` |
+
+## USB Interfaces & Control Protocol
+
+The device enumerates as a composite USB dual-CDC device (`VID:PID 0xCafe:0x4021`,
+`bcdDevice 0x0200`) with unique serial number from the RP2040 flash ID:
+
+1. **CDC 0 (`/dev/ttyACM0`, `"Serprog Data"`)** — binary `serprog` protocol
+   for unmodified `flashrom` / `flashprog`.
+2. **CDC 1 (`/dev/ttyACM1`, `"Serprog Control"`)** — line-oriented (`\n` or
+   `\r\n`, case-insensitive) ASCII control CLI for a host wrapper/GUI or
+   serial terminal:
+
+| Command | Response | Description |
+|---|---|---|
+| `1v8` | `OK MODE=1V8 ACTIVE=OFF` | Arm `1.8 V` preset (`VCC_SW` stays `0 V` until flashing) |
+| `3v3` | `OK MODE=3V3 ACTIVE=OFF` | Arm `3.3 V` preset (`VCC_SW` stays `0 V` until flashing) |
+| `off` | `OK MODE=OFF ACTIVE=OFF` | Disarm preset and immediately drop `VCC_SW` to `0 V` |
+| `status` | `OK MODE=... ACTIVE=... SPI=... FREQ=... TEST=...` | Query current mode, active rail, SPI state, and clock |
+| `ping` | `OK PONG HW=VER2 FW=0.2` | Identify the control port from a host wrapper/GUI |
+| `test 1v8` / `test 3v3` | `OK MODE=... ACTIVE=... TEST=1` | Hold `VCC_SW` ON (`30 s` auto-off) for multimeter check |
+| `test off` | `OK MODE=... ACTIVE=OFF TEST=0` | Stop multimeter test while keeping the selected preset |
+| `help` | `CMDS: ...` / `OK HELP` | List supported commands |
 
 ## Usage
 
-Find the CDC ACM serial device (`dmesg -wH` or `/dev/serial/by-id/*pico-serprog*`):
+### 1. First-Time Voltage Check (Disconnect Target Board First)
 
-Read chip:
 ```bash
-flashrom -p serprog:dev=/dev/ttyACM0,spispeed=32M -r flash.bin
+echo "test 1v8" > /dev/ttyACM1   # Yellow LED, measure ~1.80 V on J2.1
+echo "test 3v3" > /dev/ttyACM1   # Blue LED, measure ~3.32 V on J2.1
+echo "test off" > /dev/ttyACM1   # LED OFF, measure 0.00 V on J2.1
 ```
 
-Write chip:
+### 2. Normal Flashing Workflow
+
 ```bash
-flashrom -p serprog:dev=/dev/ttyACM0,spispeed=32M -w flash.bin
+# Select target voltage preset on the control port (/dev/ttyACM1)
+echo 3v3 > /dev/ttyACM1
+
+# Run flashrom on the serprog data port (/dev/ttyACM0)
+flashrom -p serprog:dev=/dev/ttyACM0,spispeed=16M -r flash.bin
+
+# Optional: disarm preset after session (VCC_SW already drops to 0 V automatically)
+echo off > /dev/ttyACM1
 ```
+
+## Building & Flashing
+
+Requires `cmake`, `make`, `arm-none-eabi-gcc`, and `pico-sdk` (v1.5.1
+recommended). Target board is fixed to `waveshare_rp2040_zero`:
+
+```bash
+# Fetches pico-sdk v1.5.1 automatically if PICO_SDK_PATH is not set
+./build.sh
+```
+
+On CMake 4.x with `pico-sdk` 1.5.x, `./build.sh` automatically sets
+`CMAKE_POLICY_VERSION_MINIMUM=3.5` for `pioasm` / `elf2uf2`.
+
+Hold the `BOOT` button on the **Waveshare RP2040-Zero** while plugging in USB,
+then copy `build/pico_serprog.uf2` onto the `RPI-RP2` drive.
 
 ## License
 
-As a lot of the code itself was heavily inspired/influenced by `stm32-vserprog`
-this code is licensed under GPLv3.
-
-`pinout.png` is based on
-[pico-pinout.svg](https://www.raspberrypi.com/documentation/microcontrollers/images/pico-pinout.svg)
-by Raspberry Pi Ltd, under the
-[Creative Commons Attribution-ShareAlike 4.0 International](https://creativecommons.org/licenses/by-sa/4.0/)
-license.
+As a lot of the code itself was heavily inspired/influenced by `stm32-vserprog`,
+this project is licensed under **GPLv3** (see [`COPYING`](COPYING)).

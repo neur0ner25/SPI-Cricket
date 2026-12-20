@@ -3,9 +3,11 @@ set(CMAKE_INCLUDE_CURRENT_DIR ON)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-if (NOT PICO_BOARD AND NOT DEFINED ENV{PICO_BOARD})
-    set(PICO_BOARD waveshare_rp2040_zero)
+if ((DEFINED PICO_BOARD AND NOT PICO_BOARD STREQUAL "waveshare_rp2040_zero") OR
+    (DEFINED ENV{PICO_BOARD} AND NOT "$ENV{PICO_BOARD}" STREQUAL "waveshare_rp2040_zero"))
+    message(FATAL_ERROR "Only waveshare_rp2040_zero is supported for pico_norspi_prog_ver2.")
 endif ()
+set(PICO_BOARD waveshare_rp2040_zero)
 
 include(pico_sdk_import.cmake)
 project(pico_serprog C CXX ASM)

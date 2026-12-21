@@ -24,6 +24,7 @@ target_link_libraries(pico_serprog PRIVATE
     pico_stdlib
     pico_unique_id
     hardware_clocks
+    hardware_dma
     hardware_pio
     hardware_spi
     hardware_watchdog

@@ -7,8 +7,9 @@
  * Also based on stm32-vserprog:
  *  https://github.com/dword1511/stm32-vserprog
  *
- * Hardware target: pico_norspi_prog_ver2 (Waveshare RP2040-Zero + switched
- * 1.8V/3.3V LDO MIC5233 + SN74AVC4T774 Ioff level-shifting transceiver).
+ * Hardware target: pico_norspi_prog_ver2 rev V1.2 (Waveshare RP2040-Zero +
+ * switched 1.8V/3.3V LDO MIC5233 + SN74AVC4T774 Ioff level-shifting transceiver
+ * + Q2 BSS138 open-drain SPI_PROG# target isolation line).
  */
 
 #include <ctype.h>
@@ -18,6 +19,7 @@
 #include "pico/stdlib.h"
 #include "pico/time.h"
 #include "hardware/clocks.h"
+#include "hardware/dma.h"
 #include "hardware/pio.h"
 #include "hardware/spi.h"
 #include "hardware/watchdog.h"
@@ -39,21 +41,23 @@
 #define SPI_MISO             4           // J1.5 <- U2.A3
 #define SPI_CS               5           // J1.6 -> U2.A4
 
-#define PIN_EN_3V3           6           // J1.7 -> U3.A (XOR) + Q1 gate (BSS138)
-#define PIN_EN_1V8           7           // J1.8 -> U3.B (XOR)
-#define PWR_EN_MASK          ((1u << PIN_EN_3V3) | (1u << PIN_EN_1V8))
+#define PIN_EN_3V3               6           // J1.7 -> U3.A (XOR) + Q1 gate (BSS138)
+#define PIN_EN_1V8               7           // J1.8 -> U3.B (XOR)
+#define PIN_SPI_PROG_EN          8           // J1.9 -> Q2 gate (BSS138) -> J2.8 SPI_PROG# (open-drain, active-LOW)
+#define PWR_EN_MASK              ((1u << PIN_EN_3V3) | (1u << PIN_EN_1V8))
+#define PWR_CTRL_MASK            (PWR_EN_MASK | (1u << PIN_SPI_PROG_EN))
 
-#define SPI_BUF_SIZE         4096
-#define SPI_CHUNK_SIZE       256
-#define SPI_MAX_XFER_LEN     65536u
-#define IO_TIMEOUT_MS        2000
-#define PINS_IDLE_TIMEOUT_MS 3000
-#define WATCHDOG_TIMEOUT_MS  3000
-#define PWR_SETTLE_MS        25          // MIC5233 soft-start + flash chip tVSL POR
-#define PWR_DISCHARGE_MS     80          // R7 (2.2k) discharge of C2/C4/C6 (~4.9uF)
-#define TEST_HOLD_TIMEOUT_MS 30000       // Auto-off timeout for manual multimeter test
-#define LED_WARN_MS          250
-#define CTRL_WRITE_TIMEOUT_MS 100
+#define SPI_DMA_BUF_SIZE         1024u
+#define SPI_MAX_XFER_LEN         65536u
+#define IO_TIMEOUT_MS            2000
+#define PINS_IDLE_TIMEOUT_MS     3000
+#define WATCHDOG_TIMEOUT_MS      3000
+#define SPI_ISOLATE_DELAY_MS     10          // Wait after GP8=1 (SPI_PROG# LOW) before enabling VCC_SW
+#define RAIL_SETTLE_DELAY_MS     15          // Wait after EN_3V3/EN_1V8 before driving SPI pins
+#define RAIL_DISCHARGE_DELAY_MS  75          // R7 (2.2k) discharge of ~6.0uF (programmer + target, 5*tau = 66ms)
+#define TEST_HOLD_TIMEOUT_MS     30000       // Auto-off timeout for manual multimeter test
+#define LED_WARN_MS              250
+#define CTRL_WRITE_TIMEOUT_MS    100
 
 enum pwr_mode {
     PWR_MODE_OFF = 0,
@@ -61,12 +65,17 @@ enum pwr_mode {
     PWR_MODE_3V3,
 };
 
-static uint8_t spi_buf[SPI_BUF_SIZE];
+static uint8_t spi_buf[2][SPI_DMA_BUF_SIZE];
+static uint spi_dma_tx;
+static uint spi_dma_rx;
+static const uint8_t spi_dma_dummy_tx = 0x00u;
+static uint8_t spi_dma_dummy_rx;
 static bool spi_enabled = false;
+static bool target_isolated = false;
 static enum pwr_mode selected_voltage = PWR_MODE_OFF;
 static enum pwr_mode active_voltage = PWR_MODE_OFF;
 static absolute_time_t spi_idle_deadline;
-static absolute_time_t pwr_discharge_deadline;
+static absolute_time_t rail_discharge_deadline;
 static bool test_power_hold = false;
 static absolute_time_t test_power_deadline;
 
@@ -187,57 +196,185 @@ static void wait_until_servicing(absolute_time_t target)
     status_led_poll();
 }
 
-static void board_power_pins_init(void)
+static void spi_dma_init(void)
 {
-    gpio_init_mask(PWR_EN_MASK);
-    gpio_put_masked(PWR_EN_MASK, 0);
-    gpio_set_dir_out_masked(PWR_EN_MASK);
-    selected_voltage = PWR_MODE_OFF;
-    active_voltage = PWR_MODE_OFF;
-    pwr_discharge_deadline = make_timeout_time_ms(PWR_DISCHARGE_MS);
+    spi_dma_tx = (uint) dma_claim_unused_channel(true);
+    spi_dma_rx = (uint) dma_claim_unused_channel(true);
 }
 
-static void power_off_vcc_sw(void)
+static void spi_dma_start_write(const uint8_t *src, uint32_t len)
 {
-    gpio_put_masked(PWR_EN_MASK, 0);
-    if (active_voltage != PWR_MODE_OFF) {
-        pwr_discharge_deadline = make_timeout_time_ms(PWR_DISCHARGE_MS);
-        active_voltage = PWR_MODE_OFF;
+    if (len == 0) {
+        return;
     }
-    status_led_poll();
+
+    dma_channel_config tx_cfg = dma_channel_get_default_config(spi_dma_tx);
+    channel_config_set_transfer_data_size(&tx_cfg, DMA_SIZE_8);
+    channel_config_set_dreq(&tx_cfg, spi_get_dreq(SPI_IF, true));
+    channel_config_set_read_increment(&tx_cfg, true);
+    channel_config_set_write_increment(&tx_cfg, false);
+    dma_channel_configure(spi_dma_tx, &tx_cfg, &spi_get_hw(SPI_IF)->dr, src, len, false);
+
+    // Drain PL022 RX FIFO in parallel so it never overflows or leaves stale bytes
+    dma_channel_config rx_cfg = dma_channel_get_default_config(spi_dma_rx);
+    channel_config_set_transfer_data_size(&rx_cfg, DMA_SIZE_8);
+    channel_config_set_dreq(&rx_cfg, spi_get_dreq(SPI_IF, false));
+    channel_config_set_read_increment(&rx_cfg, false);
+    channel_config_set_write_increment(&rx_cfg, false);
+    dma_channel_configure(spi_dma_rx, &rx_cfg, &spi_dma_dummy_rx, &spi_get_hw(SPI_IF)->dr, len, false);
+
+    dma_start_channel_mask((1u << spi_dma_tx) | (1u << spi_dma_rx));
 }
 
-static void disable_spi(void)
+static void spi_dma_start_read(uint8_t *dst, uint32_t len)
+{
+    if (len == 0) {
+        return;
+    }
+
+    // Ensure no stale bytes remain in the PL022 RX FIFO before capturing read data
+    while (spi_is_readable(SPI_IF)) {
+        (void) spi_get_hw(SPI_IF)->dr;
+    }
+
+    dma_channel_config tx_cfg = dma_channel_get_default_config(spi_dma_tx);
+    channel_config_set_transfer_data_size(&tx_cfg, DMA_SIZE_8);
+    channel_config_set_dreq(&tx_cfg, spi_get_dreq(SPI_IF, true));
+    channel_config_set_read_increment(&tx_cfg, false);
+    channel_config_set_write_increment(&tx_cfg, false);
+    dma_channel_configure(spi_dma_tx, &tx_cfg, &spi_get_hw(SPI_IF)->dr, &spi_dma_dummy_tx, len, false);
+
+    dma_channel_config rx_cfg = dma_channel_get_default_config(spi_dma_rx);
+    channel_config_set_transfer_data_size(&rx_cfg, DMA_SIZE_8);
+    channel_config_set_dreq(&rx_cfg, spi_get_dreq(SPI_IF, false));
+    channel_config_set_read_increment(&rx_cfg, false);
+    channel_config_set_write_increment(&rx_cfg, true);
+    dma_channel_configure(spi_dma_rx, &rx_cfg, dst, &spi_get_hw(SPI_IF)->dr, len, false);
+
+    dma_start_channel_mask((1u << spi_dma_tx) | (1u << spi_dma_rx));
+}
+
+static void spi_dma_abort(void)
+{
+    dma_channel_abort(spi_dma_tx);
+    dma_channel_abort(spi_dma_rx);
+    if (spi_enabled) {
+        while (spi_is_busy(SPI_IF)) {
+            watchdog_update();
+            tight_loop_contents();
+        }
+        while (spi_is_readable(SPI_IF)) {
+            (void) spi_get_hw(SPI_IF)->dr;
+        }
+        spi_get_hw(SPI_IF)->icr = SPI_SSPICR_RORIC_BITS;
+    }
+}
+
+static bool spi_dma_wait(void)
+{
+    while (dma_channel_is_busy(spi_dma_tx) || dma_channel_is_busy(spi_dma_rx)) {
+        watchdog_update();
+        status_led_poll();
+        tud_task();
+        if (session_aborted) {
+            spi_dma_abort();
+            return false;
+        }
+    }
+    return true;
+}
+
+static void spi_pins_hi_z(void)
 {
     if (spi_enabled) {
         gpio_put(SPI_CS, 1);
         busy_wait_at_least_cycles(12);
     }
 
-    // Cut VCC_SW to 0V -> U2 B-port enters hardware Ioff Hi-Z isolation
-    power_off_vcc_sw();
-
-    // Keep U2 A-port CMOS inputs at defined idle logic levels (VCCA = +3.3V)
+    // Put GP2 (SCK), GP3 (MOSI), GP4 (MISO), GP5 (CS#) into Hi-Z with no internal pulls.
+    // GP4 keeps internal pull-up disabled (pulled down externally via R9 = 10 kOhm).
     gpio_init(SPI_CS);
-    gpio_init(SPI_MISO);
-    gpio_init(SPI_MOSI);
     gpio_init(SPI_SCK);
+    gpio_init(SPI_MOSI);
+    gpio_init(SPI_MISO);
 
-    gpio_set_pulls(SPI_CS, true, false);    // U2.A4 = HIGH (CS# deselected)
-    gpio_set_pulls(SPI_MISO, false, false); // U2.A3 pulled low externally by R9 (10k)
-    gpio_set_pulls(SPI_MOSI, false, true);  // U2.A2 = LOW
-    gpio_set_pulls(SPI_SCK, false, true);   // U2.A1 = LOW
-
-    gpio_set_slew_rate(SPI_CS, GPIO_SLEW_RATE_SLOW);
-    gpio_set_slew_rate(SPI_MOSI, GPIO_SLEW_RATE_SLOW);
-    gpio_set_slew_rate(SPI_SCK, GPIO_SLEW_RATE_SLOW);
-    gpio_set_drive_strength(SPI_CS, GPIO_DRIVE_STRENGTH_4MA);
-    gpio_set_drive_strength(SPI_MOSI, GPIO_DRIVE_STRENGTH_4MA);
-    gpio_set_drive_strength(SPI_SCK, GPIO_DRIVE_STRENGTH_4MA);
+    gpio_set_pulls(SPI_CS,   false, false);
+    gpio_set_pulls(SPI_SCK,  false, false);
+    gpio_set_pulls(SPI_MOSI, false, false);
+    gpio_set_pulls(SPI_MISO, false, false);
 
     spi_deinit(SPI_IF);
     spi_enabled = false;
+}
+
+static void spi_pins_enable(uint baud)
+{
+    // Preload CS# output latch HIGH before enabling push-pull output driver
+    gpio_init(SPI_CS);
+    gpio_set_pulls(SPI_CS, false, false);
+    gpio_set_slew_rate(SPI_CS, GPIO_SLEW_RATE_SLOW);
+    gpio_set_drive_strength(SPI_CS, GPIO_DRIVE_STRENGTH_4MA);
+    gpio_put(SPI_CS, 1);
+    gpio_set_dir(SPI_CS, GPIO_OUT);
+
+    spi_init(SPI_IF, baud);
+    gpio_set_pulls(SPI_MISO, false, false);
+    gpio_set_pulls(SPI_MOSI, false, false);
+    gpio_set_pulls(SPI_SCK,  false, false);
+    gpio_set_slew_rate(SPI_MOSI, GPIO_SLEW_RATE_SLOW);
+    gpio_set_slew_rate(SPI_SCK,  GPIO_SLEW_RATE_SLOW);
+    gpio_set_drive_strength(SPI_MOSI, GPIO_DRIVE_STRENGTH_4MA);
+    gpio_set_drive_strength(SPI_SCK,  GPIO_DRIVE_STRENGTH_4MA);
+    gpio_set_function(SPI_MISO, GPIO_FUNC_SPI);
+    gpio_set_function(SPI_MOSI, GPIO_FUNC_SPI);
+    gpio_set_function(SPI_SCK,  GPIO_FUNC_SPI);
+
+    spi_enabled = true;
+}
+
+static void board_power_pins_init(void)
+{
+    // Safe idle at boot: SPI pins Hi-Z (no pulls), GP6 = 0, GP7 = 0, GP8 = 0
+    spi_pins_hi_z();
+
+    gpio_init_mask(PWR_CTRL_MASK);
+    gpio_put_masked(PWR_CTRL_MASK, 0);
+    gpio_set_dir_out_masked(PWR_CTRL_MASK);
+
+    selected_voltage = PWR_MODE_OFF;
+    active_voltage = PWR_MODE_OFF;
+    target_isolated = false;
+    rail_discharge_deadline = make_timeout_time_ms(RAIL_DISCHARGE_DELAY_MS);
+}
+
+static void disable_spi(void)
+{
     test_power_hold = false;
+
+    // 1. De-initialize / put SPI pins (GP2/GP3/GP4/GP5) into Hi-Z (no pulls)
+    spi_pins_hi_z();
+
+    // 2. Cut VCC_SW rail: GP6 = 0, GP7 = 0 (U2 B-port enters Ioff Hi-Z)
+    bool was_active_or_isolated = (active_voltage != PWR_MODE_OFF) ||
+                                  target_isolated ||
+                                  gpio_get_out_level(PIN_EN_3V3) ||
+                                  gpio_get_out_level(PIN_EN_1V8) ||
+                                  gpio_get_out_level(PIN_SPI_PROG_EN);
+
+    gpio_put_masked(PWR_EN_MASK, 0);
+    active_voltage = PWR_MODE_OFF;
+    status_led_poll();
+
+    if (was_active_or_isolated) {
+        // 3. Sleep RAIL_DISCHARGE_DELAY_MS (75 ms) while R7 (2.2 kOhm) discharges ~6.0 uF
+        rail_discharge_deadline = make_timeout_time_ms(RAIL_DISCHARGE_DELAY_MS);
+        wait_until_servicing(rail_discharge_deadline);
+
+        // 4. Release SPI_PROG# back to target (GP8 = 0 -> Q2 OFF -> J2.8 Hi-Z)
+        gpio_put(PIN_SPI_PROG_EN, 0);
+        target_isolated = false;
+    }
+
     status_led_poll();
 }
 
@@ -249,56 +386,47 @@ static bool enable_spi(uint baud)
     }
 
     refresh_spi_idle_deadline();
-    if (spi_enabled && active_voltage == selected_voltage) {
+    if (spi_enabled && target_isolated && active_voltage == selected_voltage) {
         return true;
     }
 
-    // Never step directly between 3.3V and 1.8V; always discharge through 0V first
-    if (active_voltage != PWR_MODE_OFF && active_voltage != selected_voltage) {
-        if (spi_enabled) {
-            gpio_put(SPI_CS, 1);
-            busy_wait_at_least_cycles(12);
+    if (active_voltage != PWR_MODE_OFF) {
+        // Voltage Switch (3.3V <-> 1.8V): keep GP8 = 1 throughout transition
+        // 1. De-initialize / put SPI output pins into Hi-Z (no pulls)
+        spi_pins_hi_z();
+
+        // 2. Set GP6 = 0, GP7 = 0 while keeping GP8 = 1
+        gpio_put_masked(PWR_EN_MASK, 0);
+        active_voltage = PWR_MODE_OFF;
+        rail_discharge_deadline = make_timeout_time_ms(RAIL_DISCHARGE_DELAY_MS);
+        status_led_poll();
+
+        if (!target_isolated) {
+            gpio_put(PIN_SPI_PROG_EN, 1);
+            target_isolated = true;
         }
-        power_off_vcc_sw();
-        spi_deinit(SPI_IF);
-        spi_enabled = false;
+
+        // 3. Sleep RAIL_DISCHARGE_DELAY_MS (75 ms)
+        wait_until_servicing(rail_discharge_deadline);
+    } else {
+        // Power ON (OFF -> 1.8V or OFF -> 3.3V)
+        // 1. Ensure SPI pins are Hi-Z (no pulls) and GP6 = 0, GP7 = 0
+        spi_pins_hi_z();
+        gpio_put_masked(PWR_EN_MASK, 0);
+        active_voltage = PWR_MODE_OFF;
+
+        // Finish any post-boot/reset discharge guard window if still active
+        wait_until_servicing(rail_discharge_deadline);
+
+        // 2. Assert GP8 = 1 (Q2 ON -> J2.8 SPI_PROG# LOW -> isolate target)
+        gpio_put(PIN_SPI_PROG_EN, 1);
+        target_isolated = true;
+
+        // 3. Sleep SPI_ISOLATE_DELAY_MS (10 ms) before enabling VCC_SW
+        wait_until_servicing(make_timeout_time_ms(SPI_ISOLATE_DELAY_MS));
     }
 
-    // Wait for R7 (2.2k) to bleed off any residual charge on VCC_SW
-    wait_until_servicing(pwr_discharge_deadline);
-
-    // Pre-drive SPI idle state on U2 A-port BEFORE turning on VCC_SW
-    gpio_init(SPI_CS);
-    gpio_set_pulls(SPI_CS, true, false);
-    gpio_put(SPI_CS, 1);
-    gpio_set_dir(SPI_CS, GPIO_OUT);
-    gpio_set_slew_rate(SPI_CS, GPIO_SLEW_RATE_SLOW);
-    gpio_set_drive_strength(SPI_CS, GPIO_DRIVE_STRENGTH_4MA);
-
-    spi_init(SPI_IF, baud);
-    gpio_set_function(SPI_MISO, GPIO_FUNC_SPI);
-    gpio_set_function(SPI_MOSI, GPIO_FUNC_SPI);
-    gpio_set_function(SPI_SCK,  GPIO_FUNC_SPI);
-    gpio_set_pulls(SPI_MISO, false, false);
-    gpio_set_pulls(SPI_MOSI, false, false);
-    gpio_set_pulls(SPI_SCK,  false, false);
-    gpio_set_slew_rate(SPI_MOSI, GPIO_SLEW_RATE_SLOW);
-    gpio_set_slew_rate(SPI_SCK,  GPIO_SLEW_RATE_SLOW);
-    gpio_set_drive_strength(SPI_MOSI, GPIO_DRIVE_STRENGTH_4MA);
-    gpio_set_drive_strength(SPI_SCK,  GPIO_DRIVE_STRENGTH_4MA);
-
-    // Atomically enable target LDO voltage via U3 XOR + Q1
-    uint32_t en_bits = (selected_voltage == PWR_MODE_3V3)
-                       ? (1u << PIN_EN_3V3)
-                       : (1u << PIN_EN_1V8);
-    gpio_put_masked(PWR_EN_MASK, en_bits);
-    active_voltage = selected_voltage;
-    status_led_poll();
-
-    // Allow LDO output and target flash chip Power-On Reset (tVSL) to settle
-    wait_until_servicing(make_timeout_time_ms(PWR_SETTLE_MS));
-
-    if (!test_power_hold && (session_aborted || spi_off_requested || reset_mode_requested)) {
+    if (reset_mode_requested || (!test_power_hold && (session_aborted || spi_off_requested))) {
         if (reset_mode_requested) {
             reset_mode_requested = false;
             selected_voltage = PWR_MODE_OFF;
@@ -308,7 +436,30 @@ static bool enable_spi(uint baud)
         return false;
     }
 
-    spi_enabled = true;
+    // 4. Atomically enable requested rail: (GP6=0, GP7=1) for 1.8V or (GP6=1, GP7=0) for 3.3V
+    // Single-cycle SIO XOR write ensures (GP6=1, GP7=1) never occurs.
+    uint32_t en_bits = (selected_voltage == PWR_MODE_3V3)
+                       ? (1u << PIN_EN_3V3)
+                       : (1u << PIN_EN_1V8);
+    gpio_put_masked(PWR_EN_MASK, en_bits);
+    active_voltage = selected_voltage;
+    status_led_poll();
+
+    // 5. Sleep RAIL_SETTLE_DELAY_MS (15 ms) before driving SPI pins
+    wait_until_servicing(make_timeout_time_ms(RAIL_SETTLE_DELAY_MS));
+
+    if (reset_mode_requested || (!test_power_hold && (session_aborted || spi_off_requested))) {
+        if (reset_mode_requested) {
+            reset_mode_requested = false;
+            selected_voltage = PWR_MODE_OFF;
+        }
+        spi_off_requested = false;
+        disable_spi();
+        return false;
+    }
+
+    // 6. Initialize/enable SPI pins (CS# idle HIGH) and allow SPI transactions
+    spi_pins_enable(baud);
     refresh_spi_idle_deadline();
     status_led_poll();
     return true;
@@ -443,6 +594,7 @@ static void ctrl_handle_command(char *cmd, uint current_baud)
         if (enable_spi(current_baud)) {
             ctrl_send_str("OK MODE=1V8 ACTIVE=1V8 TEST=1\r\n");
         } else {
+            test_power_hold = false;
             ctrl_send_str("ERR POWER_ON_ABORTED\r\n");
         }
     } else if (strcmp(cmd, "test 3v3") == 0 || strcmp(cmd, "test 3.3v") == 0 || strcmp(cmd, "test 3.3") == 0) {
@@ -452,6 +604,7 @@ static void ctrl_handle_command(char *cmd, uint current_baud)
         if (enable_spi(current_baud)) {
             ctrl_send_str("OK MODE=3V3 ACTIVE=3V3 TEST=1\r\n");
         } else {
+            test_power_hold = false;
             ctrl_send_str("ERR POWER_ON_ABORTED\r\n");
         }
     } else if (strcmp(cmd, "test off") == 0 || strcmp(cmd, "test 0") == 0) {
@@ -460,12 +613,13 @@ static void ctrl_handle_command(char *cmd, uint current_baud)
         ctrl_send_str(resp);
     } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "?") == 0) {
         snprintf(resp, sizeof(resp),
-                 "OK MODE=%s ACTIVE=%s SPI=%d FREQ=%u TEST=%d\r\n",
+                 "OK MODE=%s ACTIVE=%s SPI=%d FREQ=%u TEST=%d ISOL=%d\r\n",
                  pwr_mode_name(selected_voltage),
                  pwr_mode_name(active_voltage),
                  spi_enabled ? 1 : 0,
                  current_baud,
-                 test_power_hold ? 1 : 0);
+                 test_power_hold ? 1 : 0,
+                 target_isolated ? 1 : 0);
         ctrl_send_str(resp);
     } else if (strcmp(cmd, "ping") == 0) {
         ctrl_send_str("OK PONG HW=VER2 FW=0.2\r\n");
@@ -551,7 +705,8 @@ static void service_idle_housekeeping(uint current_baud)
         if (time_reached(test_power_deadline)) {
             disable_spi();
         }
-    } else if (spi_enabled && time_reached(spi_idle_deadline)) {
+    } else if ((spi_enabled || active_voltage != PWR_MODE_OFF || target_isolated) &&
+               time_reached(spi_idle_deadline)) {
         disable_spi();
     }
     ctrl_cdc_task(current_baud);
@@ -719,6 +874,7 @@ static void command_loop(void)
             {
                 uint8_t bustype = 0;
                 if (!readbyte_blocking(&bustype)) {
+                    disable_spi();
                     break;
                 }
                 // Succeed only if exactly BUS_SPI is requested
@@ -742,8 +898,8 @@ static void command_loop(void)
                     // Drain wlen payload bytes so serial framing stays synchronized
                     bool drained = true;
                     while (wlen) {
-                        uint32_t cur = MIN(wlen, sizeof(spi_buf));
-                        if (!readbytes_blocking(spi_buf, cur)) {
+                        uint32_t cur = MIN(wlen, SPI_DMA_BUF_SIZE);
+                        if (!readbytes_blocking(spi_buf[0], cur)) {
                             drained = false;
                             break;
                         }
@@ -760,25 +916,14 @@ static void command_loop(void)
 
                 bool ok = true;
                 while (wlen) {
-                    uint32_t cur = MIN(wlen, sizeof(spi_buf));
-                    if (!readbytes_blocking(spi_buf, cur)) {
+                    uint32_t cur = MIN(wlen, SPI_DMA_BUF_SIZE);
+                    if (!readbytes_blocking(spi_buf[0], cur)) {
                         ok = false;
                         break;
                     }
-                    uint32_t off = 0;
-                    while (off < cur) {
-                        uint32_t step = MIN(cur - off, SPI_CHUNK_SIZE);
-                        spi_write_blocking(SPI_IF, spi_buf + off, step);
-                        off += step;
-                        watchdog_update();
-                        status_led_poll();
-                        tud_task();
-                        if (session_aborted) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if (!ok) {
+                    spi_dma_start_write(spi_buf[0], cur);
+                    if (!spi_dma_wait()) {
+                        ok = false;
                         break;
                     }
                     wlen -= cur;
@@ -788,28 +933,51 @@ static void command_loop(void)
                     ok = false;
                 }
 
-                while (ok && rlen) {
-                    uint32_t cur = MIN(rlen, sizeof(spi_buf));
-                    uint32_t off = 0;
-                    while (off < cur) {
-                        uint32_t step = MIN(cur - off, SPI_CHUNK_SIZE);
-                        spi_read_blocking(SPI_IF, 0, spi_buf + off, step);
-                        off += step;
-                        watchdog_update();
-                        status_led_poll();
-                        tud_task();
-                        if (session_aborted) {
+                // Ping-pong DMA read pipeline: overlap next SPI block with USB bulk IN
+                if (ok && rlen) {
+                    uint8_t active = 0;
+                    uint32_t cur = MIN(rlen, SPI_DMA_BUF_SIZE);
+                    rlen -= cur;
+                    spi_dma_start_read(spi_buf[active], cur);
+
+                    for (;;) {
+                        if (!spi_dma_wait()) {
                             ok = false;
                             break;
                         }
+
+                        uint32_t next_len = 0;
+                        if (rlen) {
+                            next_len = MIN(rlen, SPI_DMA_BUF_SIZE);
+                            rlen -= next_len;
+                            spi_dma_start_read(spi_buf[active ^ 1u], next_len);
+                        }
+
+                        if (!sendbytes_blocking(spi_buf[active], cur)) {
+                            if (next_len) {
+                                spi_dma_abort();
+                            }
+                            ok = false;
+                            break;
+                        }
+
+                        if (next_len == 0) {
+                            break;
+                        }
+
+                        tud_cdc_n_write_flush(CDC_SERPROG_ITF);
+                        tud_task();
+                        active ^= 1u;
+                        cur = next_len;
                     }
-                    if (!ok || !sendbytes_blocking(spi_buf, cur)) {
-                        ok = false;
-                        break;
-                    }
-                    rlen -= cur;
                 }
 
+                if (ok) {
+                    while (spi_is_busy(SPI_IF)) {
+                        watchdog_update();
+                        tight_loop_contents();
+                    }
+                }
                 cs_deselect(SPI_CS);
                 if (ok) {
                     refresh_spi_idle_deadline();
@@ -822,6 +990,7 @@ static void command_loop(void)
             {
                 uint32_t want_baud = 0;
                 if (!readbytes_blocking(&want_baud, 4)) {
+                    disable_spi();
                     break;
                 }
                 if (want_baud) {
@@ -841,6 +1010,7 @@ static void command_loop(void)
             {
                 uint8_t state = 0;
                 if (!readbyte_blocking(&state)) {
+                    disable_spi();
                     break;
                 }
                 if (state) {
@@ -867,10 +1037,10 @@ static void command_loop(void)
 
 int main(void)
 {
-    // Force EN_3V3=0, EN_1V8=0 (VCC_SW = 0V, U2 in Ioff Hi-Z) immediately on boot
+    // Safe idle immediately on boot: SPI Hi-Z (no pulls), EN_3V3=0, EN_1V8=0, SPI_PROG_EN=0
     board_power_pins_init();
-    disable_spi();
     status_led_init();
+    spi_dma_init();
     tusb_init();
     watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
 

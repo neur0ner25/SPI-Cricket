@@ -17,6 +17,7 @@ main() {
 	export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
 
 	cmake -B "$BUILD_DIR" -S "$BASE_DIR" \
+		-DCMAKE_BUILD_TYPE=Release \
 		-DPICO_SDK_PATH="$PICO_SDK_DIR" \
 		-DPICO_BOARD="$PICO_BOARD_NAME"
 	cmake --build "$BUILD_DIR" -j"$(nproc)"

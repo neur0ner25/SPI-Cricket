@@ -277,7 +277,7 @@ static bool spi_dma_wait(void)
         watchdog_update();
         status_led_poll();
         tud_task();
-        if (session_aborted) {
+        if (session_aborted || reset_mode_requested) {
             spi_dma_abort();
             return false;
         }
@@ -385,6 +385,16 @@ static bool enable_spi(uint baud)
 {
     if (selected_voltage != PWR_MODE_1V8 && selected_voltage != PWR_MODE_3V3) {
         status_led_warn();
+        return false;
+    }
+
+    if (reset_mode_requested || (!test_power_hold && (session_aborted || spi_off_requested))) {
+        if (reset_mode_requested) {
+            reset_mode_requested = false;
+            selected_voltage = PWR_MODE_OFF;
+        }
+        spi_off_requested = false;
+        disable_spi();
         return false;
     }
 
@@ -719,8 +729,11 @@ static uint8_t read_command_byte(uint current_baud)
 {
     uint8_t b = 0;
     for (;;) {
-        service_idle_housekeeping(current_baud);
         tud_task();
+        service_idle_housekeeping(current_baud);
+        if (reset_mode_requested || spi_off_requested) {
+            continue;
+        }
         if (tud_cdc_n_available(CDC_SERPROG_ITF) &&
             tud_cdc_n_read(CDC_SERPROG_ITF, &b, 1) == 1) {
             session_aborted = false;

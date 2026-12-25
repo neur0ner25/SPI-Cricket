@@ -36,6 +36,7 @@
 
 #define SPI_IF               spi0        // Hardware PL022 instance
 #define SPI_BAUD             10000000    // Default SPI clock (10 MHz)
+#define SPI_MAX_BAUD         16000000u   // Maximum SPI clock (16 MHz)
 #define SPI_SCK              2           // J1.3 -> U2.A1
 #define SPI_MOSI             3           // J1.4 -> U2.A2
 #define SPI_MISO             4           // J1.5 <- U2.A3
@@ -291,16 +292,17 @@ static void spi_pins_hi_z(void)
         busy_wait_at_least_cycles(12);
     }
 
-    // Put GP2 (SCK), GP3 (MOSI), GP4 (MISO), GP5 (CS#) into Hi-Z with no internal pulls.
-    // GP4 keeps internal pull-up disabled (pulled down externally via R9 = 10 kOhm).
+    // Keep GP2 (SCK), GP3 (MOSI), GP4 (MISO), GP5 (CS#) as inputs while idle.
+    // U2 A-side stays powered at +3V3: pull SCK/MOSI low and CS# high so its
+    // inputs never float. GP4 keeps no internal pulls (external R9 = 10 kOhm PD).
     gpio_init(SPI_CS);
     gpio_init(SPI_SCK);
     gpio_init(SPI_MOSI);
     gpio_init(SPI_MISO);
 
-    gpio_set_pulls(SPI_CS,   false, false);
-    gpio_set_pulls(SPI_SCK,  false, false);
-    gpio_set_pulls(SPI_MOSI, false, false);
+    gpio_set_pulls(SPI_CS,   true,  false);
+    gpio_set_pulls(SPI_SCK,  false, true);
+    gpio_set_pulls(SPI_MOSI, false, true);
     gpio_set_pulls(SPI_MISO, false, false);
 
     spi_deinit(SPI_IF);
@@ -334,7 +336,7 @@ static void spi_pins_enable(uint baud)
 
 static void board_power_pins_init(void)
 {
-    // Safe idle at boot: SPI pins Hi-Z (no pulls), GP6 = 0, GP7 = 0, GP8 = 0
+    // Safe idle at boot: SPI pins parked as inputs, GP6 = 0, GP7 = 0, GP8 = 0
     spi_pins_hi_z();
 
     gpio_init_mask(PWR_CTRL_MASK);
@@ -351,25 +353,26 @@ static void disable_spi(void)
 {
     test_power_hold = false;
 
-    // 1. De-initialize / put SPI pins (GP2/GP3/GP4/GP5) into Hi-Z (no pulls)
+    // 1. De-initialize / park SPI pins (GP2/GP3/GP4/GP5) as inputs
     spi_pins_hi_z();
 
     // 2. Cut VCC_SW rail: GP6 = 0, GP7 = 0 (U2 B-port enters Ioff Hi-Z)
-    bool was_active_or_isolated = (active_voltage != PWR_MODE_OFF) ||
-                                  target_isolated ||
-                                  gpio_get_out_level(PIN_EN_3V3) ||
-                                  gpio_get_out_level(PIN_EN_1V8) ||
-                                  gpio_get_out_level(PIN_SPI_PROG_EN);
+    bool rail_was_on = (active_voltage != PWR_MODE_OFF) ||
+                       gpio_get_out_level(PIN_EN_3V3) ||
+                       gpio_get_out_level(PIN_EN_1V8);
+    bool was_isolated = target_isolated || gpio_get_out_level(PIN_SPI_PROG_EN);
 
     gpio_put_masked(PWR_EN_MASK, 0);
     active_voltage = PWR_MODE_OFF;
     status_led_poll();
 
-    if (was_active_or_isolated) {
+    if (rail_was_on) {
         // 3. Sleep RAIL_DISCHARGE_DELAY_MS (75 ms) while R7 (2.2 kOhm) discharges ~6.0 uF
         rail_discharge_deadline = make_timeout_time_ms(RAIL_DISCHARGE_DELAY_MS);
         wait_until_servicing(rail_discharge_deadline);
+    }
 
+    if (rail_was_on || was_isolated) {
         // 4. Release SPI_PROG# back to target (GP8 = 0 -> Q2 OFF -> J2.8 Hi-Z)
         gpio_put(PIN_SPI_PROG_EN, 0);
         target_isolated = false;
@@ -392,7 +395,7 @@ static bool enable_spi(uint baud)
 
     if (active_voltage != PWR_MODE_OFF) {
         // Voltage Switch (3.3V <-> 1.8V): keep GP8 = 1 throughout transition
-        // 1. De-initialize / put SPI output pins into Hi-Z (no pulls)
+        // 1. De-initialize / park SPI pins as inputs
         spi_pins_hi_z();
 
         // 2. Set GP6 = 0, GP7 = 0 while keeping GP8 = 1
@@ -410,7 +413,7 @@ static bool enable_spi(uint baud)
         wait_until_servicing(rail_discharge_deadline);
     } else {
         // Power ON (OFF -> 1.8V or OFF -> 3.3V)
-        // 1. Ensure SPI pins are Hi-Z (no pulls) and GP6 = 0, GP7 = 0
+        // 1. Ensure SPI pins are parked as inputs and GP6 = 0, GP7 = 0
         spi_pins_hi_z();
         gpio_put_masked(PWR_EN_MASK, 0);
         active_voltage = PWR_MODE_OFF;
@@ -469,7 +472,7 @@ static uint configure_spi_baudrate(uint want_baud)
 {
     uint32_t freq_in = clock_get_hz(clk_peri);
     uint32_t min_baud = (freq_in + (254u * 256u) - 1u) / (254u * 256u);
-    uint32_t max_baud = freq_in / 2u;
+    uint32_t max_baud = MIN(freq_in / 2u, SPI_MAX_BAUD);
 
     if (want_baud < min_baud) {
         want_baud = min_baud;
@@ -714,16 +717,16 @@ static void service_idle_housekeeping(uint current_baud)
 
 static uint8_t read_command_byte(uint current_baud)
 {
-    while (!tud_cdc_n_available(CDC_SERPROG_ITF)) {
+    uint8_t b = 0;
+    for (;;) {
         service_idle_housekeeping(current_baud);
         tud_task();
+        if (tud_cdc_n_available(CDC_SERPROG_ITF) &&
+            tud_cdc_n_read(CDC_SERPROG_ITF, &b, 1) == 1) {
+            session_aborted = false;
+            return b;
+        }
     }
-    service_idle_housekeeping(current_baud);
-    session_aborted = false;
-
-    uint8_t b = 0;
-    tud_cdc_n_read(CDC_SERPROG_ITF, &b, 1);
-    return b;
 }
 
 static bool wait_for_read(void)
@@ -1037,7 +1040,7 @@ static void command_loop(void)
 
 int main(void)
 {
-    // Safe idle immediately on boot: SPI Hi-Z (no pulls), EN_3V3=0, EN_1V8=0, SPI_PROG_EN=0
+    // Safe idle immediately on boot: SPI pins parked as inputs, EN_3V3=0, EN_1V8=0, SPI_PROG_EN=0
     board_power_pins_init();
     status_led_init();
     spi_dma_init();

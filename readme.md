@@ -124,9 +124,10 @@ Unused header pins: `J0.4–9` (`NC`), `J1.1–2` (`NC`), `J2.7` (`NC`).
 
 ## Firmware Safety & Isolation Behavior
 
-- **Boot / Safe Idle (`OFF`)**: Immediately on boot, SPI pins (`GP2`/`GP3`/`GP5`)
-  are placed in Hi-Z with internal pulls disabled, `GP4` (`MISO`) keeps internal
-  pull-up disabled (pulled low externally by `R9 = 10 kΩ`), and `GP6 = 0`,
+- **Boot / Safe Idle (`OFF`)**: Immediately on boot, SPI pins (`GP2`/`GP3` pulled
+  down, `GP5` pulled up) are configured as inputs so `U2`'s A-side never floats,
+  `GP4` (`MISO`) keeps internal pulls disabled (pulled low externally by
+  `R9 = 10 kΩ`), and `GP6 = 0`,
   `GP7 = 0`, `GP8 = 0` (`Q2` OFF → `J2.8` `SPI_PROG#` Hi-Z so the target board
   retains ownership of the SPI flash).
 - **Explicit voltage selection required (`MODE=OFF` default)**: At boot and
@@ -141,10 +142,10 @@ Unused header pins: `J0.4–9` (`NC`), `J1.1–2` (`NC`), `J2.7` (`NC`).
     `(1, 1)`) → wait **`15 ms`** (`RAIL_SETTLE_DELAY_MS`) → enable SPI pins
     (`CS#` idle HIGH).
   - **Voltage Switch (`3.3 V ↔ 1.8 V`)**: keep `GP8 = 1` asserted throughout →
-    SPI pins Hi-Z (no pulls) → `GP6 = GP7 = 0` → wait **`75 ms`**
+    SPI pins parked (`GP2`/`GP3` PD, `GP5` PU) → `GP6 = GP7 = 0` → wait **`75 ms`**
     (`RAIL_DISCHARGE_DELAY_MS`) → assert new rail → wait **`15 ms`**
     (`RAIL_SETTLE_DELAY_MS`) → re-enable SPI pins (`CS#` idle HIGH).
-  - **Power OFF (`1.8 V / 3.3 V → OFF`)**: SPI pins Hi-Z (no pulls) →
+  - **Power OFF (`1.8 V / 3.3 V → OFF`)**: SPI pins parked (`GP2`/`GP3` PD, `GP5` PU) →
     `GP6 = GP7 = 0` → wait **`75 ms`** (`RAIL_DISCHARGE_DELAY_MS`) →
     set `GP8 = 0` (release `SPI_PROG#` Hi-Z back to target).
 - **Automatic shutoff**: The full Power OFF sequence (`75 ms` discharge before

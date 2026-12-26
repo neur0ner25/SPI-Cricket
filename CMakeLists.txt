@@ -10,17 +10,17 @@ endif ()
 set(PICO_BOARD waveshare_rp2040_zero)
 
 include(pico_sdk_import.cmake)
-project(pico_serprog C CXX ASM)
+project(spi_cricket C CXX ASM)
 
 pico_sdk_init()
 
-add_executable(pico_serprog)
-pico_generate_pio_header(pico_serprog ${CMAKE_CURRENT_LIST_DIR}/ws2812.pio)
-target_sources(pico_serprog PRIVATE main.c usb_descriptors.c)
+add_executable(spi_cricket)
+pico_generate_pio_header(spi_cricket ${CMAKE_CURRENT_LIST_DIR}/ws2812.pio)
+target_sources(spi_cricket PRIVATE main.c usb_descriptors.c)
 set_source_files_properties(main.c usb_descriptors.c PROPERTIES
     COMPILE_OPTIONS "-Wall;-Wextra;-Werror"
 )
-target_link_libraries(pico_serprog PRIVATE
+target_link_libraries(spi_cricket PRIVATE
     pico_stdlib
     pico_unique_id
     hardware_clocks
@@ -30,4 +30,4 @@ target_link_libraries(pico_serprog PRIVATE
     hardware_watchdog
     tinyusb_device
 )
-pico_add_extra_outputs(pico_serprog)
+pico_add_extra_outputs(spi_cricket)

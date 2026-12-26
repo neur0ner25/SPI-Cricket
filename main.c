@@ -635,7 +635,7 @@ static void ctrl_handle_command(char *cmd, uint current_baud)
                  target_isolated ? 1 : 0);
         ctrl_send_str(resp);
     } else if (strcmp(cmd, "ping") == 0) {
-        ctrl_send_str("OK PONG HW=VER2 FW=0.2\r\n");
+        ctrl_send_str("OK PONG HW=VER2 FW=0.4\r\n");
     } else if (strcmp(cmd, "help") == 0) {
         ctrl_send_str("CMDS: 1v8 | 3v3 | off | status | ping | test 1v8 | test 3v3 | test off\r\nOK HELP\r\n");
     } else {
@@ -865,7 +865,7 @@ static void command_loop(void)
             }
         case S_CMD_Q_PGMNAME:
             {
-                static const char progname[16] = "pico-serprog";
+                static const char progname[16] = "SPI-Cricket";
 
                 sendbyte_blocking(S_ACK);
                 sendbytes_blocking(progname, sizeof(progname));

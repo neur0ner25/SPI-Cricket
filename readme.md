@@ -1,6 +1,7 @@
-# pico-serprog (`pico_norspi_prog_ver2`)
+# SPI-Cricket (`pico_norspi_prog_ver2`)
 
-Custom **1.8 V / 3.3 V** SPI NOR flash programmer built around the **Waveshare
+Tiny **1.8 V / 3.3 V** in-system SPI NOR flash programmer — like the Noisy
+Cricket, only silent on the bus. Built around the **Waveshare
 RP2040-Zero** and the `pico_norspi_prog_ver2` carrier PCB (`45 × 35 mm`,
 2-layer, `4 × Ø1.8 mm` grounded mounting holes on `40.6 × 30.6 mm` centers). It
 is designed to stay permanently connected to a motherboard's SPI flash ISP
@@ -166,8 +167,10 @@ Unused header pins: `J0.4–9` (`NC`), `J1.1–2` (`NC`), `J2.7` (`NC`).
 
 ## USB Interfaces & Control Protocol
 
-The device enumerates as a composite USB dual-CDC device (`VID:PID 0xCafe:0x4021`,
-`bcdDevice 0x0200`) with unique serial number from the RP2040 flash ID:
+The device enumerates as a composite USB dual-CDC device (`SPI-Cricket`,
+placeholder `VID:PID 0xCafe:0x4021` pending `0x2E8A` PID allocation via
+`raspberrypi/usb-pid`, `bcdDevice 0x0200`) with unique serial number from the
+RP2040 flash ID:
 
 1. **CDC 0 (`/dev/ttyACM0`, `"Serprog Data"`)** — binary `serprog` protocol
    for unmodified `flashrom` / `flashprog`.
@@ -181,7 +184,7 @@ The device enumerates as a composite USB dual-CDC device (`VID:PID 0xCafe:0x4021
 | `3v3` | `OK MODE=3V3 ACTIVE=OFF` | Arm `3.3 V` preset (`VCC_SW` stays `0 V` until flashing) |
 | `off` | `OK MODE=OFF ACTIVE=OFF` | Disarm preset and immediately drop `VCC_SW` to `0 V` |
 | `status` | `OK MODE=... ACTIVE=... SPI=... FREQ=... TEST=... ISOL=...` | Query current mode, active rail, SPI state, clock, and `GP8` isolation |
-| `ping` | `OK PONG HW=VER2 FW=0.2` | Identify the control port from a host wrapper/GUI |
+| `ping` | `OK PONG HW=VER2 FW=0.4` | Identify the control port from a host wrapper/GUI |
 | `test 1v8` / `test 3v3` | `OK MODE=... ACTIVE=... TEST=1` | Hold `VCC_SW` ON (`30 s` auto-off) for multimeter check |
 | `test off` | `OK MODE=... ACTIVE=OFF TEST=0` | Stop multimeter test while keeping the selected preset |
 | `help` | `CMDS: ...` / `OK HELP` | List supported commands |
@@ -223,7 +226,7 @@ On CMake 4.x with `pico-sdk` 1.5.x, `./build.sh` automatically sets
 `CMAKE_POLICY_VERSION_MINIMUM=3.5` for `pioasm` / `elf2uf2`.
 
 Hold the `BOOT` button on the **Waveshare RP2040-Zero** while plugging in USB,
-then copy `build/pico_serprog.uf2` onto the `RPI-RP2` drive.
+then copy `build/spi_cricket.uf2` onto the `RPI-RP2` drive.
 
 ## License
 

@@ -165,8 +165,8 @@ uint8_t const * tud_descriptor_configuration_cb(uint8_t index)
 char const* string_desc_arr [] =
 {
   (const char[]) { 0x09, 0x04 }, // 0: is supported language is English (0x0409)
-  "pico-serprog",                // 1: Manufacturer
-  "pico-serprog SPI Programmer", // 2: Product
+  "SPI-Cricket",                    // 1: Manufacturer
+  "SPI-Cricket SPI NOR Programmer", // 2: Product (max 31 chars)
   "",                            // 3: Serials, populated from chip unique ID
   "Serprog Data",                // 4: CDC 0 Interface (flashrom serprog)
   "Serprog Control",             // 5: CDC 1 Interface (voltage control CLI)

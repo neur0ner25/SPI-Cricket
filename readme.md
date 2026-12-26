@@ -61,6 +61,19 @@ flowchart LR
 
 ![pico_norspi_prog_ver2 PCB Layout](docs/pcb.png)
 
+### 3D-Printed Enclosure (`RP2040_Case/`)
+
+Snap-fit enclosure modeled in FreeCAD for `pico_norspi_prog_ver2`, featuring a recessed USB-C cutout, `J2` ISP header opening with pin-1 marker, and a central light pipe over the WS2812 status LED.
+
+![RP2040_Case Assembled](RP2040_Case/RP2040_Case_assembled.png)
+
+![RP2040_Case Exploded](RP2040_Case/RP2040_Case_exploded.png)
+
+- **Print-ready STLs**: [`RP2040_Case_Base.stl`](RP2040_Case/RP2040_Case_Base.stl), [`RP2040_Case_Lid.stl`](RP2040_Case/RP2040_Case_Lid.stl), [`RP2040_Case_LightPipe.stl`](RP2040_Case/RP2040_Case_LightPipe.stl)
+- **3MF profile (Bambu Lab A1, PLA Basic, 0.08 mm)**: [`RP2040_Case_Lid_A1_PLA-Basic_0.08mm.3mf`](RP2040_Case/RP2040_Case_Lid_A1_PLA-Basic_0.08mm.3mf)
+- **CAD sources**: [`RP2040_Case.FCStd`](RP2040_Case/RP2040_Case.FCStd) (FreeCAD), [`RP2040_Case.step`](RP2040_Case/RP2040_Case.step) (STEP)
+- **Additional renders & earlier revisions**: `RP2040_Case/*.png`, [`RP2040_Case/v1/`](RP2040_Case/v1/), [`RP2040_Case/v2/`](RP2040_Case/v2/)
+
 ## Hardware Overview
 
 ### Voltage Switching Truth Table
